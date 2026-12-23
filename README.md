@@ -651,7 +651,7 @@ for.
 | `src/pty.rs` | PTY and the shell process |
 | `src/gpu.rs` | GPU compositor: glyph atlas, image textures, instanced quads |
 | `src/config.rs` | the configuration file |
-| `src/app.rs` | window, input, event loop |
+| `src/app/` | windows, tabs and the event loop, with keyboard, mouse, overlays and drawing in files of their own |
 
 Built on [rustybuzz] (shaping), [swash] (rasterisation), [unicode-bidi] (UAX #9),
 [vte] (ANSI parsing), [portable-pty], [winit] and [wgpu].
