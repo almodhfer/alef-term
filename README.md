@@ -404,8 +404,18 @@ to preserve application colours exactly, and press Cmd Shift R to apply it.
 Full-screen applications can also have their own themes. Alef reports
 its current colours and light/dark appearance; applications that draw explicit
 RGB or 256-colour backgrounds must choose their own matching light scheme.
-For [Herdr](https://herdr.dev/docs/configuration/#theme), enable this in
-`~/.config/herdr/config.toml` on each machine:
+
+[Herdr](https://herdr.dev/docs/configuration/#theme) is one of those: its bars
+and menus are Catppuccin whatever the terminal's theme is, dark ones over a light
+window included. To give them Alef's colours instead, in every theme and as soon
+as you switch, set this in `~/.config/herdr/config.toml` on each machine:
+
+```toml
+[theme]
+name = "terminal"
+```
+
+To keep Herdr's own themes and only follow light and dark:
 
 ```toml
 [theme]
