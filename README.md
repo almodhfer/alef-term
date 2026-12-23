@@ -231,7 +231,7 @@ profile also enables optimization so scrolling and text shaping remain responsiv
 
 Requires Rust 1.85+. On Linux, drawing uses Vulkan, falling back to software
 rendering when no Vulkan driver is present; both X11 and Wayland support are
-built in. Fonts are picked in this order:
+built in, though an X11 session needs `libxkbcommon-x11` installed. Fonts are picked in this order:
 
 | Slot | Preferred | Falls back to |
 | --- | --- | --- |
@@ -521,6 +521,9 @@ session keeps at most 256 of them and 128 MB of pixels; past that the oldest go.
 ```sh
 cargo test
 ```
+
+GitHub runs the suite on Linux and macOS for every push and pull request
+([`ci.yml`](.github/workflows/ci.yml)).
 
 The test suite covers: VT and grid behaviour; the built-in themes, the theme
 picker and saving its choice; font coverage and fallback; the
