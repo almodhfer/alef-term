@@ -204,7 +204,7 @@ fn every_column_maps_to_some_cell() {
 fn glyphs_stay_within_the_row_bounds() {
     let cols = 30;
     let (l, _t) = layout("مرحبا بالعالم", cols, BidiMode::ForceLtr);
-    let mut fonts = Fonts::new(16.0, None).unwrap();
+    let fonts = Fonts::new(16.0, None).unwrap();
     let width = cols as f32 * fonts.cell_w;
     for g in &l.glyphs {
         assert!(g.x >= -2.0, "glyph starts before the row: {}", g.x);
@@ -270,7 +270,7 @@ fn layout_ctx(
         &mut fonts,
         BidiMode::ForceLtr,
         true,
-        RowContext { pre, post },
+        RowContext { pre, post, ..Default::default() },
     )
 }
 

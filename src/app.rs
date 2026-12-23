@@ -918,11 +918,11 @@ impl Pane {
         let (px, py) = (self.renderer.pad_x, self.renderer.pad_y + self.tab_bar_height());
         let row = (((pos.y as f32 - py) / ch).floor().max(0.0) as usize)
             .min(self.term.grid.rows.saturating_sub(1));
-        let col = (((pos.x as f32 - px) / cw).floor().max(0.0) as usize)
-            .min(self.term.grid.cols.saturating_sub(1));
+        let last = self.term.grid.cols.saturating_sub(1);
+        let x = (pos.x as f32 - px).max(0.0);
         let cell = match self.renderer.row_layout(row) {
-            Some(l) => l.cell_at(col),
-            None => col,
+            Some(l) => l.cell_at(l.column_at(x, cw).min(last)),
+            None => ((x / cw) as usize).min(last),
         };
         Hit {
             row,

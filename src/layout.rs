@@ -8,14 +8,16 @@
 //!
 //! Two invariants keep full-screen programs working:
 //!
-//! 1. **The visual column grid is strictly uniform.** Column `v` always covers
-//!    pixels `[v*cell_w, (v+1)*cell_w)`. Bidi is a *permutation of cells onto
-//!    columns*, never a change of column widths. Backgrounds, selection, the
-//!    cursor and hit-testing all read the grid, so they stay exact.
-//! 2. **Glyph ink inside that grid is free.** Advances come from the font and
-//!    are never scaled; ink may overhang its columns. Squeezing glyphs to fit
-//!    a cell is what tears Arabic joins apart, and it buys nothing, because
-//!    nothing downstream measures ink.
+//! 1. **Bidi is a permutation of cells onto columns**, never a change in how
+//!    many there are. Column `v` covers pixels `[v*cell_w, (v+1)*cell_w)`, so
+//!    everything a program lines up stays lined up.
+//! 2. **Arabic is spaced as text between fixed points.** Words are never
+//!    exactly as wide as the columns they own, so the words between two fixed
+//!    points (a Latin letter, a bracket, a border) are spaced evenly within
+//!    the columns they own together; see [`Layouter::place_words`]. Inside
+//!    such a stretch columns follow the letters drawn in them. Backgrounds,
+//!    the selection, the cursor and hit-testing must therefore ask
+//!    [`RowLayout::span`] and [`RowLayout::column_at`] rather than multiply.
 
 use crate::font::{Fonts, Slot, Style};
 use crate::grid::{Attrs, Row};
@@ -51,6 +53,10 @@ pub struct RowContext<'a> {
     pub pre: &'a str,
     /// Text logically following this row (head of the row it wraps into).
     pub post: &'a str,
+    /// Base direction of the field this row continues, when it does. A
+    /// sentence keeps its direction where the margin breaks it, whatever
+    /// language the next row happens to start with.
+    pub base: Option<bool>,
 }
 
 #[derive(Default)]
@@ -64,6 +70,12 @@ pub struct RowLayout {
     pub rtl: bool,
     /// Direction of each logical cell; a Latin cell in a mixed row is LTR.
     rtl_cells: Vec<bool>,
+    /// Left edge of each column in pixels, and the right edge of the last.
+    /// Empty when every column is one cell wide, as in a row without Arabic.
+    edges: Vec<f32>,
+    /// Base direction (true for RTL) of the field that runs off the end of the
+    /// row, for the row it wraps into. `None` when the row ends on a barrier.
+    pub continues: Option<bool>,
 }
 
 impl RowLayout {
@@ -74,6 +86,22 @@ impl RowLayout {
     /// Logical cell drawn at a visual column.
     pub fn cell_at(&self, col: usize) -> usize {
         self.visual_cells.get(col).copied().unwrap_or(col)
+    }
+
+    /// Where a visual column is drawn: its left edge and width in pixels.
+    pub fn span(&self, col: usize, cell_w: f32) -> (f32, f32) {
+        match self.edges.get(col..col + 2) {
+            Some(e) => (e[0], (e[1] - e[0]).max(0.0)),
+            None => (col as f32 * cell_w, cell_w),
+        }
+    }
+
+    /// The visual column drawn at `x` pixels from the left of the row.
+    pub fn column_at(&self, x: f32, cell_w: f32) -> usize {
+        if self.edges.is_empty() {
+            return (x / cell_w).max(0.0) as usize;
+        }
+        self.edges.partition_point(|&e| e <= x).saturating_sub(1)
     }
 
     pub fn is_rtl(&self, cell: usize) -> bool {
@@ -87,9 +115,12 @@ impl RowLayout {
 fn auto_base(text: &str) -> Option<Level> {
     let first = text.split_whitespace().next().unwrap_or("");
     let prompt = first.starts_with(['$', '%', '#', '>', '❯', '➜']);
-    let path = first.starts_with(['/', '~', '.']) || first.contains('/')
+    // A slash also joins Arabic alternatives (و/أو), and a dot also separates
+    // decimals (3.5), so neither makes a path without a Latin letter.
+    let latin = |s: &str| s.contains(|c: char| c.is_ascii_alphabetic());
+    let path = first.starts_with(['/', '~', '.']) || (first.contains('/') && latin(first))
         || first.rsplit_once('.').is_some_and(|(_, ext)| {
-            !ext.is_empty() && ext.chars().all(|c| c.is_ascii_alphanumeric())
+            latin(ext) && ext.chars().all(|c| c.is_ascii_alphanumeric())
         });
     if prompt || path {
         return Some(Level::ltr());
@@ -107,6 +138,28 @@ fn auto_base(text: &str) -> Option<Level> {
         }
     }
     (ltr > rtl).then(Level::ltr)
+}
+
+/// Base direction of the field that reaches the end of `text`, a row above the
+/// first one on screen; `base` is that of the field it continues itself. Rows
+/// below take theirs from [`RowLayout::continues`]; this is only for where
+/// drawing starts.
+pub fn direction_at_end(text: &str, base: Option<bool>) -> Option<bool> {
+    let mut start = 0;
+    let mut blank = false;
+    for (i, c) in text.char_indices() {
+        let barrier = crate::boxdraw::is_procedural(c) || c == '\t';
+        if barrier || (c == ' ' && blank) {
+            start = i + c.len_utf8();
+        }
+        blank = c == ' ';
+    }
+    let field = &text[start..];
+    if field.trim().is_empty() {
+        return None;
+    }
+    base.filter(|_| start == 0)
+        .or_else(|| Some(ParagraphBidiInfo::new(field, auto_base(field)).paragraph_level.is_rtl()))
 }
 
 /// Split the field `items[ts..te]` into `(start, end, reorder)` segments,
@@ -194,6 +247,41 @@ struct Item {
 /// form depends only on its immediate neighbours, so a couple of characters is
 /// plenty.
 const CONTEXT_CHARS: usize = 2;
+
+/// The narrowest gap between two words, in cells. Text denser than this allows
+/// is set slightly smaller instead.
+const MIN_GAP: f32 = 0.6;
+/// The widest gap between two words, in cells. What is left over beyond this
+/// goes to the ends of the stretch.
+const MAX_GAP: f32 = 1.25;
+/// How far dense text may reach into a blank beside it, in cells.
+const OVERHANG: f32 = 0.2;
+
+/// Characters of one run that share a face, shaped together.
+struct Group {
+    slot: Slot,
+    /// The face; one slot may hold several when fallback fonts are loaded.
+    font: usize,
+    style: Style,
+    items: Vec<usize>,
+    /// The columns it owns, in pixels: left edge and width.
+    x: f32,
+    w: f32,
+    /// Shaped glyphs of a cursive group, from its own left edge.
+    glyphs: Vec<PositionedGlyph>,
+    /// The width of each item as drawn, in the order of `items`.
+    widths: Vec<f32>,
+    /// Reach of its ink above and below the baseline at full size.
+    up: f32,
+    down: f32,
+    rtl: bool,
+}
+
+impl Group {
+    fn width(&self) -> f32 {
+        self.widths.iter().sum()
+    }
+}
 
 /// Explicit bidi controls and joiners. These take part in bidi resolution but
 /// must never reach the shaper, which would emit `.notdef` boxes for them.
@@ -354,7 +442,8 @@ impl Layouter {
                         if bidi_enabled && mode == BidiMode::Auto {
                             // The field opens a row or a pane: nothing but
                             // blanks back to the margin or a border.
-                            let leads = self.items[..ts].iter().rev()
+                            // A row that continues a sentence has no line number.
+                            let leads = ctx.base.is_none() && self.items[..ts].iter().rev()
                                 .find(|it| !blank(it))
                                 .map_or(true, |it| is_barrier_char(it));
                             structured_fields(&self.items, row, ts, te, leads, &mut segments);
@@ -370,8 +459,14 @@ impl Layouter {
         }
 
         // --- 3. Walk segments left to right, assigning columns as we go.
-        let cell_w = fonts.cell_w;
+        //
+        // Shaping waits until every column is known: where a word sits depends
+        // on what is drawn beside it.
         let mut column = 0usize;
+        let mut runs: Vec<(Vec<usize>, bool, usize)> = Vec::new(); // (items, rtl, first column)
+        let last_end = self.items.len();
+        // One blank at the end is an ordinary space; more is a barrier.
+        let open_end = row.cells.len().min(cols) <= self.items.last().map_or(0, |it| it.cell + it.columns) + 1;
 
         for (s, e, reorderable) in segments {
             if !reorderable || !bidi_enabled {
@@ -390,15 +485,7 @@ impl Layouter {
                 }
                 let idxs: Vec<usize> = (s..e).collect();
                 let start_col = column - idxs.iter().map(|&i| self.items[i].columns).sum::<usize>();
-                self.shape_run(
-                    &idxs,
-                    false,
-                    start_col as f32 * cell_w,
-                    (column - start_col) as f32 * cell_w,
-                    row,
-                    fonts,
-                    &mut out,
-                );
+                runs.push((idxs, false, start_col));
                 continue;
             }
 
@@ -414,14 +501,20 @@ impl Layouter {
                 }
             }
             let base = match mode {
-                BidiMode::Auto => auto_base(&self.text),
+                BidiMode::Auto => match ctx.base {
+                    Some(rtl) if s == 0 => Some(if rtl { Level::rtl() } else { Level::ltr() }),
+                    _ => auto_base(&self.text),
+                },
                 BidiMode::ForceLtr => Some(Level::ltr()),
                 BidiMode::ForceRtl => Some(Level::rtl()),
             };
             let info = ParagraphBidiInfo::new(&self.text, base);
-            let (levels, runs) = info.visual_runs(0..self.text.len());
+            if e == last_end && open_end {
+                out.continues = Some(info.paragraph_level.is_rtl());
+            }
+            let (levels, visual_runs) = info.visual_runs(0..self.text.len());
 
-            for run in &runs {
+            for run in &visual_runs {
                 let rtl = levels.get(run.start).map_or(false, |l| l.is_rtl());
                 out.rtl |= rtl;
 
@@ -454,23 +547,19 @@ impl Layouter {
                     c += it.columns;
                 }
 
-                self.shape_run(
-                    &idxs,
-                    rtl,
-                    column as f32 * cell_w,
-                    run_columns as f32 * cell_w,
-                    row,
-                    fonts,
-                    &mut out,
-                );
+                runs.push((idxs, rtl, column));
                 column += run_columns;
             }
         }
 
+        // --- 4. Shape and place.
+        for (idxs, rtl, start) in &runs {
+            self.shape_run(idxs, *rtl, *start, row, fonts, &mut out);
+        }
         out
     }
 
-    /// Shape one run and place its glyphs across `[box_x, box_x + box_w]`.
+    /// Shape one run and place its glyphs, starting at column `start`.
     ///
     /// `idxs` is in **logical** order. rustybuzz expects its buffer in logical
     /// order and emits glyphs already reversed for a right-to-left buffer, so
@@ -480,8 +569,7 @@ impl Layouter {
         &mut self,
         idxs: &[usize],
         rtl: bool,
-        box_x: f32,
-        box_w: f32,
+        start: usize,
         row: &Row,
         fonts: &mut Fonts,
         out: &mut RowLayout,
@@ -491,16 +579,11 @@ impl Layouter {
         // each glyph takes its colour from the cell it came from instead.
         //
         // We also break at spaces, because a space ends a cursive joining
-        // group. Anchoring each group separately means the slack between two
-        // words lands in the gap between them, where it belongs, instead of
-        // pooling at one end of the line.
-        struct Group {
-            slot: Slot,
-            /// The face; one slot may hold several when fallback fonts are loaded.
-            font: usize,
-            style: Style,
-            items: Vec<usize>,
-        }
+        // group and is what `place_words` widens or narrows.
+        let new_group = |slot, font, style, items| Group {
+            slot, font, style, items, rtl, x: 0.0, w: 0.0,
+            glyphs: Vec::new(), widths: Vec::new(), up: 0.0, down: 0.0,
+        };
         let mut groups: Vec<Group> = Vec::new();
         for &i in idxs {
             let it = &self.items[i];
@@ -513,11 +596,11 @@ impl Layouter {
             let breaks = it.ch == ' ';
             match groups.last_mut() {
                 Some(g) if g.slot == slot && g.font == font && g.style == style && !breaks => g.items.push(i),
-                _ => groups.push(Group { slot, font, style, items: vec![i] }),
+                _ => groups.push(new_group(slot, font, style, vec![i])),
             }
             if breaks {
                 // force the next character to open a fresh group
-                groups.push(Group { slot, font, style, items: Vec::new() });
+                groups.push(new_group(slot, font, style, Vec::new()));
             }
         }
         groups.retain(|g| !g.items.is_empty());
@@ -530,31 +613,15 @@ impl Layouter {
 
         let cell_w = fonts.cell_w;
 
-        // Column span of each group, so it can be anchored independently.
-        let mut spans: Vec<(f32, f32)> = Vec::new();
-        {
-            let mut x = box_x;
-            for g in &groups {
-                let w = g.items.iter().map(|&i| self.items[i].columns).sum::<usize>() as f32
-                    * cell_w;
-                spans.push((x, w));
-                x += w;
-            }
+        // The columns each group owns.
+        let mut x = start as f32 * cell_w;
+        for g in &mut groups {
+            g.x = x;
+            g.w = g.items.iter().map(|&i| self.items[i].columns).sum::<usize>() as f32 * cell_w;
+            x += g.w;
         }
-        let _ = box_w;
 
-        // Groups are visited in logical order, so a word is placed before the
-        // punctuation that follows it. `trailing` is the last item of the
-        // cursive group just placed and the slack left at its trailing edge.
-        let mut trailing: Option<(usize, f32)> = None;
-        // Cursive words collect here until their phrase ends; see `place_phrase`.
-        let room = (fonts.baseline, fonts.cell_h - fonts.baseline);
-        let mut phrase: Vec<Word> = Vec::new();
-        let mut gap_pending = false;
-        let order: Vec<usize> =
-            if rtl { (0..groups.len()).rev().collect() } else { (0..groups.len()).collect() };
-        for gi in order {
-            let g = &groups[gi];
+        for g in &mut groups {
             let font = g.font;
             let px = fonts.px_for(g.slot);
             let upem = fonts.faces[font].upem;
@@ -659,10 +726,6 @@ impl Layouter {
                 continue;
             }
             let origin = kept[0].1;
-            let natural: f32 =
-                kept.iter().map(|&(k, _)| poss[k].x_advance as f32 * scale).sum();
-
-            let (span_x, span_w) = spans[gi];
 
             // Non-cursive scripts are snapped to the grid, one cluster per
             // cell. This is not optional: `cell_w` is rounded to a whole pixel
@@ -674,32 +737,6 @@ impl Layouter {
             // Arabic is exempt because snapping is exactly what tears cursive
             // joins apart: a word has to be placed as one piece.
             if !cursive {
-                // A single blank between two words continues the phrase;
-                // anything else ends it.
-                let it = &self.items[first];
-                let lone_blank = g.items.len() == 1 && it.ch == ' ' && it.marks.is_empty();
-                if rtl && lone_blank && !phrase.is_empty() && !gap_pending {
-                    gap_pending = true;
-                } else {
-                    trailing = place_phrase(&mut phrase, out, room, cell_w);
-                    gap_pending = false;
-                }
-                // A cursive word rarely fills the cells it owns, and the slack
-                // sits at its trailing edge — exactly where closing punctuation
-                // goes. Centred in its own cell, a bracket or comma would stand
-                // a visible gap away from the word it closes, so it is drawn
-                // against the word's ink instead.
-                let (pull, pull_by) = match trailing.take() {
-                    Some((prev, slack)) if rtl && first == prev + 1 => {
-                        let closes = |&&i: &&usize| {
-                            let it = &self.items[i];
-                            it.marks.is_empty()
-                                && matches!(it.ch, ')' | ']' | '}' | ',' | '.' | ';' | ':' | '!' | '?' | '»' | '"' | '\'')
-                        };
-                        (g.items.iter().take_while(closes).count(), slack)
-                    }
-                    _ => (0, 0.0),
-                };
                 // Glyph order is visual; cluster IDs remain logical. The next
                 // glyph therefore has a *smaller* cluster ID in RTL runs.
                 let mut boundaries: Vec<usize> = kept.iter()
@@ -736,9 +773,6 @@ impl Layouter {
                     // Centre the cluster in its cell so the rounding slack is
                     // split evenly rather than pushed to one side.
                     let mut pen = col as f32 * cell_w + (cell_span - adv) * 0.5;
-                    if start < pull {
-                        pen += pull_by;
-                    }
                     // An icon is sized to the room it has, whichever cut of the
                     // font supplies it: about two cells when a blank follows,
                     // its own cell when text does.
@@ -783,66 +817,229 @@ impl Layouter {
                 continue;
             }
 
-            // A cursive word is not placed yet. It joins the phrase it belongs
-            // to, and the phrase is set as a whole once it is complete.
-            let glyphs = kept.iter().filter_map(|&(k, at)| {
+            // Advances are used verbatim, so GPOS mark anchoring places harakat
+            // exactly where the font intends. The word is placed as a whole
+            // once its neighbours are shaped too.
+            for &(k, at) in &kept {
                 let src = infos[k].cluster as usize;
                 let item = self.items.get(src).unwrap_or(&self.items[g.items[0]]);
-                let inkless = item.ch == ' ' && item.marks.is_empty();
-                (!inkless && !crate::boxdraw::is_procedural(item.ch)).then(|| WordGlyph {
-                    glyph: infos[k].glyph_id as u16,
-                    cell: item.cell,
-                    at: at - origin,
-                    x_off: poss[k].x_offset as f32 * scale,
-                    y_off: poss[k].y_offset as f32 * scale,
-                })
-            }).collect();
-            // How far the word's ink reaches above and below the baseline.
-            let (mut up, mut down) = (0.0f32, 0.0f32);
-            for &(k, _) in &kept {
+                // How far the word's ink reaches above and below the baseline.
                 if let Some(ink) = face.glyph_bounding_box(rustybuzz::ttf_parser::GlyphId(infos[k].glyph_id as u16)) {
-                    up = up.max((ink.y_max as f32 + poss[k].y_offset as f32) * scale);
-                    down = down.max(-(ink.y_min as f32 + poss[k].y_offset as f32) * scale);
+                    g.up = g.up.max((ink.y_max as f32 + poss[k].y_offset as f32) * scale);
+                    g.down = g.down.max(-(ink.y_min as f32 + poss[k].y_offset as f32) * scale);
+                }
+                if !crate::boxdraw::is_procedural(item.ch) {
+                    g.glyphs.push(PositionedGlyph {
+                        font,
+                        glyph: infos[k].glyph_id as u16,
+                        x: at - origin + poss[k].x_offset as f32 * scale,
+                        y: poss[k].y_offset as f32 * scale,
+                        px,
+                        stretch: 1.0,
+                        cell: item.cell,
+                    });
                 }
             }
-            // What stands beside the word decides where its spare room goes:
-            // text touching it keeps touching it, and a word that opens the
-            // row keeps the margin.
-            let inked = |it: &Item| !(it.ch == ' ' && it.marks.is_empty());
-            let (west, east) = ((span_x / cell_w).round() as usize, ((span_x + span_w) / cell_w).round() as usize);
-            let leads = rtl && phrase.is_empty()
-                && self.items.iter().all(|it| !inked(it) || out.column_of(it.cell) < east);
-            let held_east = self.items.iter().any(|it| inked(it) && out.column_of(it.cell) == east);
-            let held_west = west > 0
-                && self.items.iter().any(|it| inked(it) && out.column_of(it.cell) + it.columns == west);
-            phrase.push(Word {
-                leads: leads || held_east,
-                held_west,
-                font,
-                px,
-                glyphs,
-                up,
-                down,
-                natural,
-                span_x,
-                span_w,
-                last,
-                gap: if gap_pending { cell_w * WORD_GAP } else { 0.0 },
-            });
-            gap_pending = false;
-            // A phrase is laid out from its right edge; a cursive word in a
-            // left-to-right run stands alone.
-            if !rtl {
-                place_phrase(&mut phrase, out, room, cell_w);
+            // The letters of a ligature share its width.
+            g.widths = vec![0.0; g.items.len()];
+            for cluster in kept.chunk_by(|a, b| infos[a.0].cluster == infos[b.0].cluster) {
+                let first = infos[cluster[0].0].cluster as usize;
+                let next = kept.iter().map(|&(k, _)| infos[k].cluster as usize).filter(|&c| c > first).min();
+                let from = g.items.partition_point(|&i| i < first);
+                let to = next.map_or(g.items.len(), |n| g.items.partition_point(|&i| i < n));
+                let advance: f32 = cluster.iter().map(|&(k, _)| poss[k].x_advance as f32 * scale).sum();
+                for w in &mut g.widths[from..to] {
+                    *w += advance / (to - from) as f32;
+                }
             }
             self.buf = Some(shaped.clear());
         }
-        place_phrase(&mut phrase, out, room, cell_w);
+
+        // Latin letters, digits and brackets are fixed to their cells. The
+        // Arabic words and spaces between two of them are spaced as a unit.
+        let room = (fonts.baseline, fonts.cell_h - fonts.baseline);
+        let fixed = |g: &Group| g.slot != Slot::Arabic && !self.is_space(g);
+        let mut stretches: Vec<(usize, usize)> = Vec::new();
+        let mut from = 0;
+        while from < groups.len() {
+            let to = (from..groups.len()).find(|&i| fixed(&groups[i])).unwrap_or(groups.len());
+            if from < to {
+                stretches.push((from, to));
+            }
+            from = to + 1;
+        }
+        // In reading order, so that room freed by closing punctuation passes
+        // to the words after it.
+        if rtl {
+            stretches.reverse();
+        }
+        let mut freed = 0.0;
+        let mut closed = usize::MAX;
+        for (from, to) in stretches {
+            let extra = if to == closed { freed } else { 0.0 };
+            // Closing punctuation is drawn against the word it follows, unless
+            // that would part it from text on its other side, as in the dot of
+            // a file name.
+            let (word, after) = (&groups[from], from.checked_sub(1).map(|i| &groups[i]));
+            let closing = after.filter(|_| rtl && !self.is_space(word)).map_or(0, |g| {
+                let n = g.items.iter().take_while(|&&i| self.closes(i)).count();
+                let next = self.items.get(g.items[0] + n);
+                let parted = n == g.items.len() && next.is_some_and(|it| !out.is_rtl(it.cell) && it.ch != ' ');
+                if parted { 0 } else { n }
+            });
+            let shift = self.place_words(&groups[from..to], extra, closing > 0, row, cell_w, room, out);
+            if closing > 0 && shift > 0.0 {
+                let g = after.unwrap();
+                let cells: Vec<usize> = g.items[..closing].iter().map(|&i| self.items[i].cell).collect();
+                for glyph in out.glyphs.iter_mut().filter(|p| cells.contains(&p.cell)) {
+                    glyph.x += shift;
+                }
+                for &cell in &cells {
+                    let col = out.column_of(cell);
+                    out.edges[col] = col as f32 * cell_w + shift;
+                }
+                if closing == g.items.len() {
+                    (closed, freed) = (from - 1, shift);
+                }
+            }
+        }
+    }
+
+    fn is_space(&self, g: &Group) -> bool {
+        matches!(g.items[..], [i] if self.items[i].ch == ' ' && self.items[i].marks.is_empty())
+    }
+
+    /// Whether an item is punctuation that closes the word before it.
+    fn closes(&self, i: usize) -> bool {
+        let it = &self.items[i];
+        it.marks.is_empty()
+            && matches!(it.ch, ')' | ']' | '}' | ',' | '.' | ';' | ':' | '!' | '?' | '»' | '"' | '\'')
+    }
+
+    /// Place a stretch of Arabic words and the spaces between them.
+    ///
+    /// The grid gives every letter one cell, but ص is far wider than ا, so a
+    /// word is almost never exactly as wide as its columns. Left at the edge of
+    /// them, it adds whatever is left over to one side, so every gap on the
+    /// line comes out different and most are too wide. The stretch as a whole
+    /// owns a fixed width, so what is left over is shared equally among the
+    /// spaces in it and beside it instead, and all of them look alike.
+    ///
+    /// Only when the whole stretch has more ink than room is anything made
+    /// narrower, and then every word by the same factor, shared between size
+    /// and width. One word at half size beside its neighbours is glaring; a
+    /// line a few percent smaller and a few percent condensed is not noticed.
+    ///
+    /// `extra` is room to the right of the stretch that nothing uses. With
+    /// `pulls`, what stands to the left will be drawn against the text; the
+    /// distance it has to move is returned.
+    #[allow(clippy::too_many_arguments)]
+    fn place_words(
+        &self,
+        groups: &[Group],
+        extra: f32,
+        pulls: bool,
+        row: &Row,
+        cell_w: f32,
+        room: (f32, f32),
+        out: &mut RowLayout,
+    ) -> f32 {
+        let (Some(first), Some(last)) = (groups.first(), groups.last()) else { return 0.0 };
+        let natural: f32 = groups.iter().map(Group::width).sum();
+        if natural <= 0.0 {
+            return 0.0;
+        }
+        let (left, right) = (first.x, last.x + last.w);
+        let (start, end) = ((left / cell_w).round() as usize, (right / cell_w).round() as usize);
+        let right = right + extra;
+        let cols = out.visual_cells.len();
+        let blank = |col: usize| row.cells.get(out.cell_at(col)).is_none_or(|c| c.ch == ' ');
+
+        // Stacked marks reach past a row sized for plain letters. They may
+        // spill a little into the rows beside it; past that the stretch is
+        // drawn smaller, in steps, until its tallest word fits.
+        let spill = (room.0 + room.1) * MARK_SPILL;
+        let tall = groups.iter().fold(1.0f32, |fit, g| {
+            let within = |ink: f32, room: f32| if ink > room + spill { (room + spill) / ink } else { 1.0 };
+            fit.min(within(g.up, room.0)).min(within(g.down, room.1))
+        });
+        let tall = if tall < 1.0 { ((tall * 16.0).floor() / 16.0).max(0.5) } else { 1.0 };
+        let ink = natural * tall;
+
+        // Text starts at the left margin and stays against whatever it
+        // touches, as in تقرير.pdf. A blank beside it is one more space.
+        let spaces = groups.iter().filter(|g| self.is_space(g)).count() as f32;
+        let before = if start > 0 && blank(start - 1) { 1.0 } else { 0.0 };
+        let after = if end < cols && blank(end) { 1.0 } else { 0.0 };
+        let ends_line = (end..cols).all(blank);
+
+        let slack = right - left - spaces * cell_w - ink;
+        let mut shift = 0.0;
+        let (mut x, gap, k);
+        if slack >= 0.0 {
+            let shares = spaces + before + after;
+            let share = (slack / shares.max(1.0)).min((MAX_GAP - 1.0) * cell_w);
+            // What is left goes where it shows least: after the end of the
+            // line, or else into a blank or the margin, or else to both sides.
+            let rest = slack - share * shares;
+            let (takes_left, takes_right) = (before > 0.0 || (start == 0 && after == 0.0), after > 0.0);
+            let rest_left = match (takes_left, takes_right) {
+                _ if ends_line && end < cols => 0.0,
+                _ if pulls => rest,
+                (true, false) => rest,
+                (false, true) => 0.0,
+                _ => rest * 0.5,
+            };
+            x = left + before * share + rest_left;
+            if pulls {
+                shift = rest_left;
+            }
+            gap = cell_w + share;
+            k = tall;
+        } else {
+            // Too dense for full spaces. Narrow them, and past that set the
+            // whole stretch smaller.
+            let give = (spaces * (1.0 - MIN_GAP) + (before + after) * OVERHANG) * cell_w;
+            let used = if give > 0.0 { (-slack / give).min(1.0) } else { 0.0 };
+            k = ((right - left - spaces * cell_w + give * used) / natural).min(tall);
+            gap = cell_w * (1.0 - used * (1.0 - MIN_GAP));
+            x = left - before * used * OVERHANG * cell_w;
+        }
+        // Quantised so a row of condensed words shares cached glyphs. Narrowing
+        // is shared between size and width, as far as the row's height allows.
+        let stretch = if k < tall { ((k.sqrt().max(k / tall)) * 32.0).round() / 32.0 } else { 1.0 };
+        let size = k / stretch;
+
+        if out.edges.is_empty() {
+            out.edges = (0..=cols).map(|c| c as f32 * cell_w).collect();
+        }
+        if shift > 0.0 {
+            out.edges[start] = left + shift;
+        }
+        for g in groups {
+            let space = self.is_space(g);
+            out.glyphs.extend(g.glyphs.iter().map(|p| PositionedGlyph {
+                x: x + p.x * k,
+                y: p.y * size,
+                px: p.px * size,
+                stretch,
+                ..*p
+            }));
+            for n in 0..g.items.len() {
+                let n = if g.rtl { g.items.len() - 1 - n } else { n };
+                let col = out.column_of(self.items[g.items[n]].cell);
+                // The outer edges belong to what stands beside the stretch, so
+                // columns leave no holes.
+                if col > start && col < end {
+                    out.edges[col] = x.clamp(left, right);
+                }
+                x += if space { gap } else { g.widths.get(n).copied().unwrap_or(0.0) * k };
+            }
+        }
+        shift
     }
 }
 
-/// The least blank left between two words of a phrase, in cells. Arabic ink
-/// overhangs its advance at both ends, so much less than this reads as one word.
 /// Icon fonts keep their symbols in the private use areas. Powerline
 /// separators are left out: they join the cells beside them.
 fn is_icon(c: char) -> bool {
@@ -902,134 +1099,5 @@ fn fit_separator(fonts: &Fonts, font: usize, glyph: u16, px: f32, pen: f32) -> O
     })
 }
 
-const WORD_GAP: f32 = 0.6;
 /// How far marks may reach into a neighbouring row, as a share of the row.
 const MARK_SPILL: f32 = 0.2;
-
-/// One shaped glyph of a [`Word`], positioned relative to the word's origin.
-struct WordGlyph {
-    glyph: u16,
-    cell: usize,
-    at: f32,
-    x_off: f32,
-    y_off: f32,
-}
-
-/// A shaped cursive word waiting to be placed with the rest of its phrase.
-struct Word {
-    font: usize,
-    px: f32,
-    glyphs: Vec<WordGlyph>,
-    /// Reach of the word's ink above and below the baseline at full size.
-    up: f32,
-    down: f32,
-    /// Width of the word's ink at full size.
-    natural: f32,
-    /// The columns the word owns.
-    span_x: f32,
-    span_w: f32,
-    /// Its last item, for the punctuation that may follow.
-    last: usize,
-    /// Blank required between this word and the one before it.
-    gap: f32,
-    /// The word keeps its right edge: it opens the row, or text touches it.
-    leads: bool,
-    /// Text touches the word's left edge.
-    held_west: bool,
-}
-
-/// Place a phrase — cursive words separated by single blanks, in logical
-/// order — and return its last item with the slack left beyond its final word.
-///
-/// The grid gives every letter one cell, but ص is far wider than ا. A word of
-/// wide letters has more ink than its cells hold while its neighbours have
-/// room to spare, so words are not confined to their own cells:
-///
-/// - Each word starts at the leading edge of its cells unless the word before
-///   it has run over, in which case it is pushed along; a word that would
-///   overrun the end of the phrase is pulled back into the room before it. The
-///   phrase as a whole never leaves the cells it owns.
-/// - Only when the whole phrase has more ink than cells is anything made
-///   narrower, and then every word by the same factor, shared between size and
-///   width. One word at half size beside its neighbours is glaring; a phrase a
-///   few percent smaller and a few percent condensed is not noticed.
-fn place_phrase(phrase: &mut Vec<Word>, out: &mut RowLayout, room: (f32, f32), cell_w: f32) -> Option<(usize, f32)> {
-    let (first, last) = (phrase.first()?, phrase.last()?);
-    let (right, left) = (first.span_x + first.span_w, last.span_x);
-    let trailing_item = last.last;
-    let needed: f32 = phrase.iter().map(|w| w.natural + w.gap).sum();
-    let wide = if needed > right - left && needed > 0.0 { (right - left) / needed } else { 1.0 };
-    // Stacked marks reach past a row sized for plain letters. They may spill
-    // a little into the rows beside it; past that the phrase is drawn
-    // smaller, in steps, until its tallest word fits.
-    let spill = (room.0 + room.1) * MARK_SPILL;
-    let tall = phrase.iter().fold(1.0f32, |fit, w| {
-        let up = if w.up > room.0 + spill { (room.0 + spill) / w.up } else { 1.0 };
-        let down = if w.down > room.1 + spill { (room.1 + spill) / w.down } else { 1.0 };
-        fit.min(up).min(down)
-    });
-    let tall = if tall < 1.0 { ((tall * 16.0).floor() / 16.0).max(0.5) } else { 1.0 };
-    let k = wide.min(tall);
-    // Quantised so a row of condensed words shares cached glyphs. Narrowing
-    // is shared between size and width, as far as the row's height allows.
-    let stretch = if k < tall { ((k.sqrt().max(k / tall)) * 32.0).round() / 32.0 } else { 1.0 };
-    let size = k / stretch;
-
-    // Words are usually narrower than their cells. Set close together, with
-    // one cell between them, the phrase reads as text; the room left over
-    // goes to its two ends, or to one end when the other is held. No word
-    // moves more than a cell from the cells it owns, so the pointer and the
-    // cursor still land on the word they point at.
-    let blank = |w: &Word| if w.gap > 0.0 { cell_w } else { 0.0 };
-    let set: f32 = phrase.iter().map(|w| w.natural * k + blank(w)).sum();
-    let mut lefts = Vec::with_capacity(phrase.len());
-    if set <= right - left {
-        let mut pen = if first.leads {
-            right
-        } else if last.held_west {
-            left + set
-        } else {
-            right - (right - left - set) * 0.5
-        };
-        let mut shift = 0.0f32;
-        for w in phrase.iter() {
-            pen -= blank(w) + w.natural * k;
-            // A word split by a change of colour stays in one piece.
-            if w.gap > 0.0 || lefts.is_empty() {
-                let own = w.span_x + (w.span_w - w.natural * k) * 0.5;
-                shift = (pen - own).clamp(-cell_w, cell_w) - (pen - own);
-            }
-            lefts.push(pen + shift);
-        }
-    } else {
-        // Over-full: push along from the leading edge, then pull back from
-        // the trailing one.
-        let mut limit = f32::INFINITY;
-        for w in phrase.iter() {
-            let edge = (w.span_x + w.span_w).min(limit - w.gap * k);
-            limit = edge - w.natural * k;
-            lefts.push(limit);
-        }
-        let mut bound = left;
-        for (w, x) in phrase.iter().zip(lefts.iter_mut()).rev() {
-            *x = x.max(bound);
-            bound = *x + (w.natural + w.gap) * k;
-        }
-    }
-
-    let slack = (lefts.last().copied().unwrap_or(left) - left).max(0.0);
-    for (w, x) in phrase.drain(..).zip(lefts) {
-        for g in w.glyphs {
-            out.glyphs.push(PositionedGlyph {
-                font: w.font,
-                glyph: g.glyph,
-                x: x + (g.at + g.x_off) * k,
-                y: g.y_off * size,
-                px: w.px * size,
-                stretch,
-                cell: g.cell,
-            });
-        }
-    }
-    Some((trailing_item, slack))
-}

@@ -130,8 +130,19 @@ fn fit_cells(text: &str, cols: usize) -> crate::grid::Row {
 
 /// A cell's underline in its style. `top` is where a single underline sits
 /// and `bottom` the bottom of the cell, which the other styles stay above.
-fn draw_underline<T: Target>(canvas: &mut T, fonts: &mut Fonts, attrs: Attrs, x: f32, top: f32, bottom: f32, colour: Rgb) {
-    let w = fonts.cell_w;
+fn draw_underline<T: Target>(canvas: &mut T, fonts: &mut Fonts, line: (Attrs, Rgb, f32, f32), top: f32, bottom: f32) {
+    let (attrs, colour, from, to) = line;
+    // Patterns repeat once per cell. Under part of an Arabic word the length is
+    // not a whole number of cells, so they are drawn a little closer together.
+    let cells = ((to - from) / fonts.cell_w - 0.01).ceil().max(1.0);
+    let w = (to - from) / cells;
+    for n in 0..cells as usize {
+        underline_cell(canvas, fonts, attrs, from + n as f32 * w, w, top, bottom, colour);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn underline_cell<T: Target>(canvas: &mut T, fonts: &mut Fonts, attrs: Attrs, x: f32, w: f32, top: f32, bottom: f32, colour: Rgb) {
     let dot = (fonts.size_px / 16.0).round().max(1.0);
     if attrs.contains(Attrs::UNDERLINE_CURLY) {
         let wave = fonts.undercurl();
@@ -340,6 +351,7 @@ fn layout_key(
     cols: usize,
     pre: &str,
     post: &str,
+    base: Option<bool>,
     mode: crate::term::BidiMode,
     bidi_on: bool,
     generation: u64,
@@ -349,6 +361,7 @@ fn layout_key(
     cols.hash(&mut h);
     pre.hash(&mut h);
     post.hash(&mut h);
+    base.hash(&mut h);
     (mode as u8).hash(&mut h);
     bidi_on.hash(&mut h);
     generation.hash(&mut h);
@@ -449,6 +462,8 @@ impl Renderer {
         let top = term.grid.viewport_top();
         let mut highlights = vec![None; cols];
         let mut colours = Vec::with_capacity(cols);
+        // Direction of the sentence running into the next row, when one does.
+        let mut continues = direction_above(&term.grid, top + first, cols);
         for ri in first..rows as isize {
             let abs = top + ri;
             let Some(row) = term.grid.line(abs) else {
@@ -473,8 +488,9 @@ impl Renderer {
             } else {
                 String::new()
             };
+            let base = continues.take();
             let key =
-                layout_key(row, cols, &pre, &post, term.bidi_mode, bidi_on, fonts.generation());
+                layout_key(row, cols, &pre, &post, base, term.bidi_mode, bidi_on, fonts.generation());
             self.live.push(key);
             if !self.cache.contains_key(&key) {
                 let fresh = self.layouter.layout_row_ctx(
@@ -483,11 +499,14 @@ impl Renderer {
                     fonts,
                     term.bidi_mode,
                     bidi_on,
-                    crate::layout::RowContext { pre: &pre, post: &post },
+                    crate::layout::RowContext { pre: &pre, post: &post, base },
                 );
                 self.cache.insert(key, fresh);
             }
             let layout = self.cache.get(&key).expect("just inserted");
+            if row.wrapped {
+                continues = layout.continues;
+            }
             let y = grid_top + (ri as f32 + frac) * cell_h;
 
             // Resolve each logical cell once so text, borders and decorations
@@ -540,7 +559,8 @@ impl Renderer {
             for (col, &cell_idx) in layout.visual_cells.iter().enumerate() {
                 let Some(&(_, bg)) = colours.get(cell_idx) else { continue };
                 if bg != def_bg {
-                    canvas.fill_rect(self.pad_x + col as f32 * cell_w, y, cell_w, cell_h, bg);
+                    let (x, w) = layout.span(col, cell_w);
+                    canvas.fill_rect(self.pad_x + x, y, w, cell_h, bg);
                 }
             }
 
@@ -583,24 +603,36 @@ impl Renderer {
             // --- underline / strikeout, drawn per visual column so they run
             // continuously under reordered text ---
             let hover = opts.hover_link.filter(|h| abs >= 0 && h.line == abs as usize);
+            // The underline being drawn: its style, colour, and extent so far.
+            let mut line: Option<(Attrs, Rgb, f32, f32)> = None;
+            let bottom = y + cell_h;
             for (col, &cell_idx) in layout.visual_cells.iter().enumerate() {
-                let Some(cell) = row.cells.get(cell_idx) else { continue };
-                if cell.attrs.contains(Attrs::HIDDEN) { continue; }
+                let Some(cell) = row.cells.get(cell_idx).filter(|c| !c.attrs.contains(Attrs::HIDDEN)) else { continue };
+                let (x, w) = layout.span(col, cell_w);
+                let x = self.pad_x + x;
                 if hover.is_some_and(|h| cell_idx >= h.start && cell_idx < h.end) {
-                    let x = self.pad_x + col as f32 * cell_w;
-                    canvas.fill_rect(x, y + baseline + 2.0, cell_w, 1.0, palette.cursor);
+                    canvas.fill_rect(x, y + baseline + 2.0, w, 1.0, palette.cursor);
                 }
-                if cell.attrs.intersects(Attrs::UNDERLINE | Attrs::STRIKEOUT) {
-                    let fg = colours[cell_idx].0;
-                    let x = self.pad_x + col as f32 * cell_w;
-                    if cell.attrs.contains(Attrs::UNDERLINE) {
-                        let colour = cell.underline_color().map_or(fg, |c| palette.resolve(c, true));
-                        draw_underline(canvas, fonts, cell.attrs, x, y + baseline + 2.0, y + cell_h, colour);
-                    }
-                    if cell.attrs.contains(Attrs::STRIKEOUT) {
-                        canvas.fill_rect(x, y + baseline - cell_h * 0.25, cell_w, 1.0, fg);
+                let fg = colours[cell_idx].0;
+                if cell.attrs.contains(Attrs::STRIKEOUT) {
+                    canvas.fill_rect(x, y + baseline - cell_h * 0.25, w, 1.0, fg);
+                }
+                if !cell.attrs.contains(Attrs::UNDERLINE) {
+                    continue;
+                }
+                let style = cell.attrs & (Attrs::UNDERLINE | Attrs::UNDERLINE_STYLES);
+                let colour = cell.underline_color().map_or(fg, |c| palette.resolve(c, true));
+                match &mut line {
+                    Some((s, c, _, end)) if *s == style && *c == colour && (*end - x).abs() < 0.01 => *end = x + w,
+                    _ => {
+                        if let Some(done) = line.replace((style, colour, x, x + w)) {
+                            draw_underline(canvas, fonts, done, y + baseline + 2.0, bottom);
+                        }
                     }
                 }
+            }
+            if let Some(done) = line {
+                draw_underline(canvas, fonts, done, y + baseline + 2.0, bottom);
             }
 
             if ri >= 0 {
@@ -737,7 +769,10 @@ impl Renderer {
                 };
                 let col = layout.column_of(cur.col.min(cols.saturating_sub(1)));
                 let cursor_rtl = layout.is_rtl(cur.col);
-                let x = self.pad_x + col as f32 * cell_w;
+                let (x, w) = layout.span(col, cell_w);
+                // On a letter as thin as alef it still has to be easy to see.
+                let cur_w = w.max(cell_w * 0.5);
+                let x = self.pad_x + x - (cur_w - w) * 0.5;
                 let y = grid_top + (cur.row as f32 + frac) * cell_h;
                 let shape = match term.cursor_style.blink {
                     // An application that set a style gets its shape.
@@ -746,18 +781,18 @@ impl Renderer {
                 };
                 if !opts.focused {
                     // Hollow box when unfocused, whatever the shape.
-                    canvas.fill_rect(x, y, cell_w, 1.0, palette.cursor);
-                    canvas.fill_rect(x, y + cell_h - 1.0, cell_w, 1.0, palette.cursor);
+                    canvas.fill_rect(x, y, cur_w, 1.0, palette.cursor);
+                    canvas.fill_rect(x, y + cell_h - 1.0, cur_w, 1.0, palette.cursor);
                     canvas.fill_rect(x, y, 1.0, cell_h, palette.cursor);
-                    canvas.fill_rect(x + cell_w - 1.0, y, 1.0, cell_h, palette.cursor);
+                    canvas.fill_rect(x + cur_w - 1.0, y, 1.0, cell_h, palette.cursor);
                 } else if shape == CursorShape::Underline {
-                    canvas.fill_rect(x, y + cell_h - 2.0, cell_w, 2.0, palette.cursor);
+                    canvas.fill_rect(x, y + cell_h - 2.0, cur_w, 2.0, palette.cursor);
                 } else if shape == CursorShape::Bar {
                     // On the leading edge: the side the next character lands on.
-                    let bx = if cursor_rtl { x + cell_w - 2.0 } else { x };
+                    let bx = if cursor_rtl { x + cur_w - 2.0 } else { x };
                     canvas.fill_rect(bx, y, 2.0, cell_h, palette.cursor);
                 } else {
-                    canvas.fill_rect(x, y, cell_w, cell_h, palette.cursor);
+                    canvas.fill_rect(x, y, cur_w, cell_h, palette.cursor);
                     // Re-draw the glyph(s) of that cell in the background
                     // colour so the character stays legible under the block.
                     let row = term.grid.viewport_row(cur.row);
@@ -779,7 +814,7 @@ impl Renderer {
                 // A thin marker on the leading edge shows the writing direction
                 // the cursor will advance in — invaluable in mixed text.
                 if layout.rtl {
-                    let edge = if cursor_rtl { x } else { x + cell_w - 2.0 };
+                    let edge = if cursor_rtl { x } else { x + cur_w - 2.0 };
                     canvas.fill_rect(edge, y, 2.0, cell_h * 0.35, palette.selection_bg);
                 }
             }
@@ -972,7 +1007,7 @@ impl Renderer {
             fonts,
             crate::term::BidiMode::Auto,
             true,
-            crate::layout::RowContext { pre: "", post: "" },
+            crate::layout::RowContext::default(),
         );
         let baseline = fonts.baseline;
         for g in &layout.glyphs {
@@ -1006,6 +1041,27 @@ fn row_tail(row: &crate::grid::Row, cols: usize) -> String {
     }
     out.reverse();
     out.into_iter().collect()
+}
+
+/// Direction of the sentence that runs into line `abs` from the rows above it,
+/// for the first row drawn; the rows below follow from their neighbours.
+fn direction_above(grid: &crate::grid::Grid, abs: isize, cols: usize) -> Option<bool> {
+    /// Far enough for any sentence, and a bound on one endless line of data.
+    const MAX_ROWS: isize = 50;
+    let wraps = |line: isize| grid.line(line).is_some_and(|r| r.wrapped);
+    let mut from = abs;
+    while wraps(from - 1) && abs - from < MAX_ROWS {
+        from -= 1;
+    }
+    // Row by row, as they would be drawn: the row a sentence starts on decides
+    // for the rest of it.
+    (from..abs).filter_map(|line| grid.line(line)).fold(None, |base, row| {
+        let text: String = row.cells.iter().take(cols)
+            .filter(|c| !c.attrs.contains(Attrs::WIDE_SPACER))
+            .map(|c| c.ch)
+            .collect();
+        crate::layout::direction_at_end(&text, base)
+    })
 }
 
 /// The first few characters of a row, for use as shaping post-context.
