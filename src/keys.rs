@@ -146,13 +146,15 @@ pub fn encode(
                 let b = match c {
                     'a'..='z' => (c as u8) - b'a' + 1,
                     'A'..='Z' => (c as u8) - b'A' + 1,
-                    '[' => 27,
-                    '\\' => 28,
-                    ']' => 29,
-                    '^' => 30,
-                    '_' => 31,
-                    ' ' => 0,
-                    '?' => 127,
+                    // The rest as xterm has them, with the digits VT220s used
+                    // for the ones a keyboard may not reach.
+                    ' ' | '@' | '2' => 0,
+                    '[' | '3' => 27,
+                    '\\' | '4' => 28,
+                    ']' | '5' => 29,
+                    '^' | '6' => 30,
+                    '_' | '/' | '7' => 31,
+                    '?' | '8' => 127,
                     _ => return None,
                 };
                 vec![b]

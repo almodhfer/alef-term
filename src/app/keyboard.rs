@@ -84,7 +84,10 @@ impl Pane {
         }
 
         let text = event.text.as_deref();
-        if let Some(bytes) = self.key_bytes(&event.logical_key, text) {
+        let key = if self.modifiers.control_key() {
+            crate::input::control_key(&event.logical_key, event.physical_key)
+        } else { event.logical_key.clone() };
+        if let Some(bytes) = self.key_bytes(&key, text) {
             self.send(&bytes);
             if self.selection.take().is_some() {
                 self.needs_redraw = true;

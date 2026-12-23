@@ -1,7 +1,8 @@
 //! Key encoding: what actually goes down the pipe when you press a key.
 
+use alef_term::input::control_key;
 use alef_term::keys::{encode, KeyContext};
-use winit::keyboard::{Key, ModifiersState, NamedKey, SmolStr};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey, SmolStr};
 
 fn ch(s: &str) -> Key {
     Key::Character(SmolStr::new(s))
@@ -153,4 +154,30 @@ fn kitty_leaves_ordinary_typing_alone() {
     let e = ModifiersState::empty();
     assert_eq!(encode(&ch("a"), Some("a"), e, kitty(1)).unwrap(), b"a");
     assert_eq!(encode(&ch("م"), Some("م"), e, kitty(1)).unwrap(), "م".as_bytes());
+}
+
+#[test]
+fn ctrl_letters_work_on_an_arabic_layout() {
+    // The key marked C types ؤ there, and Ctrl+C must still interrupt.
+    let ctrl = ModifiersState::CONTROL;
+    for (typed, code, byte) in [
+        ("ؤ", KeyCode::KeyC, 0x03),
+        ("ي", KeyCode::KeyD, 0x04),
+        ("لا", KeyCode::KeyB, 0x02),
+        ("ظ", KeyCode::Slash, 0x1f),
+        ("с", KeyCode::KeyC, 0x03), // Cyrillic
+    ] {
+        let key = control_key(&ch(typed), PhysicalKey::Code(code));
+        assert_eq!(with(&key, Some(typed), ctrl), [byte], "Ctrl+{typed}");
+    }
+    // Latin layouts keep the letter they type, wherever its key is.
+    assert_eq!(control_key(&ch("z"), PhysicalKey::Code(KeyCode::KeyY)), ch("z"));
+    assert_eq!(control_key(&ch("é"), PhysicalKey::Code(KeyCode::Digit2)), ch("é"));
+}
+
+#[test]
+fn ctrl_with_signs_and_digits_sends_what_xterm_does() {
+    for (key, byte) in [("/", 0x1f), ("_", 0x1f), ("7", 0x1f), ("2", 0), ("@", 0), ("3", 0x1b), ("6", 0x1e), ("8", 0x7f)] {
+        assert_eq!(with(&ch(key), Some(key), ModifiersState::CONTROL), [byte], "Ctrl+{key}");
+    }
 }

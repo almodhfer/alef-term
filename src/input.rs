@@ -2,6 +2,40 @@
 use std::path::Path;
 use winit::keyboard::{Key, KeyCode, PhysicalKey};
 
+/// The Latin letter or sign on a physical key, as on a US keyboard.
+fn latin_key(code: KeyCode) -> Option<&'static str> {
+    Some(match code {
+        KeyCode::KeyA => "a", KeyCode::KeyB => "b", KeyCode::KeyC => "c",
+        KeyCode::KeyD => "d", KeyCode::KeyE => "e", KeyCode::KeyF => "f",
+        KeyCode::KeyG => "g", KeyCode::KeyH => "h", KeyCode::KeyI => "i",
+        KeyCode::KeyJ => "j", KeyCode::KeyK => "k", KeyCode::KeyL => "l",
+        KeyCode::KeyM => "m", KeyCode::KeyN => "n", KeyCode::KeyO => "o",
+        KeyCode::KeyP => "p", KeyCode::KeyQ => "q", KeyCode::KeyR => "r",
+        KeyCode::KeyS => "s", KeyCode::KeyT => "t", KeyCode::KeyU => "u",
+        KeyCode::KeyV => "v", KeyCode::KeyW => "w", KeyCode::KeyX => "x",
+        KeyCode::KeyY => "y", KeyCode::KeyZ => "z",
+        KeyCode::BracketLeft => "[", KeyCode::BracketRight => "]",
+        KeyCode::Backslash => "\\", KeyCode::Slash => "/",
+        KeyCode::Digit1 => "1", KeyCode::Digit2 => "2", KeyCode::Digit3 => "3",
+        KeyCode::Digit4 => "4", KeyCode::Digit5 => "5", KeyCode::Digit6 => "6",
+        KeyCode::Digit7 => "7", KeyCode::Digit8 => "8", KeyCode::Digit9 => "9",
+        KeyCode::Digit0 => "0", KeyCode::Equal => "=", KeyCode::Minus => "-",
+        _ => return None,
+    })
+}
+
+/// The key a program is told about when Ctrl is held. A control code exists
+/// only for Latin letters, so with Arabic, Cyrillic or another such layout in
+/// use it is the letter printed on the same key: Ctrl+C stays Ctrl+C.
+pub fn control_key(logical: &Key, physical: PhysicalKey) -> Key {
+    match (logical, physical) {
+        (Key::Character(c), PhysicalKey::Code(code)) if c.chars().next().is_some_and(|c| c >= '\u{370}') => {
+            latin_key(code).map_or_else(|| logical.clone(), |text| Key::Character(text.into()))
+        }
+        _ => logical.clone(),
+    }
+}
+
 /// Keep Command shortcuts available while typing on an Arabic keyboard.
 /// ASCII layouts retain their logical bindings (including Dvorak/AZERTY).
 pub fn command_key(logical: &Key, physical: PhysicalKey) -> Key {
@@ -11,19 +45,7 @@ pub fn command_key(logical: &Key, physical: PhysicalKey) -> Key {
         }
     }
     let PhysicalKey::Code(code) = physical else { return logical.clone() };
-    let text = match code {
-        KeyCode::KeyA => "a", KeyCode::KeyC => "c", KeyCode::KeyF => "f",
-        KeyCode::KeyG => "g", KeyCode::KeyK => "k", KeyCode::KeyN => "n",
-        KeyCode::KeyP => "p", KeyCode::KeyQ => "q", KeyCode::KeyR => "r",
-        KeyCode::KeyT => "t", KeyCode::KeyV => "v", KeyCode::KeyW => "w",
-        KeyCode::BracketLeft => "[", KeyCode::BracketRight => "]",
-        KeyCode::Digit1 => "1", KeyCode::Digit2 => "2", KeyCode::Digit3 => "3",
-        KeyCode::Digit4 => "4", KeyCode::Digit5 => "5", KeyCode::Digit6 => "6",
-        KeyCode::Digit7 => "7", KeyCode::Digit8 => "8", KeyCode::Digit9 => "9",
-        KeyCode::Digit0 => "0", KeyCode::Equal => "=", KeyCode::Minus => "-",
-        _ => return logical.clone(),
-    };
-    Key::Character(text.into())
+    latin_key(code).map_or_else(|| logical.clone(), |text| Key::Character(text.into()))
 }
 
 fn bidi_control(c: char) -> bool {
