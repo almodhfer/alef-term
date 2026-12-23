@@ -462,6 +462,7 @@ impl Renderer {
         let top = term.grid.viewport_top();
         let mut highlights = vec![None; cols];
         let mut colours = Vec::with_capacity(cols);
+        let blank = crate::grid::Cell::default();
         // Direction of the sentence running into the next row, when one does.
         let mut continues = direction_above(&term.grid, top + first, cols);
         for ri in first..rows as isize {
@@ -523,7 +524,10 @@ impl Renderer {
                 }
             }
             colours.clear();
-            colours.extend(row.cells.iter().take(cols).enumerate().map(|(cell_idx, cell)| {
+            // Scrollback rows end with their text, but a selection still covers
+            // the blanks after it.
+            colours.extend((0..cols).map(|cell_idx| {
+                let cell = row.cells.get(cell_idx).unwrap_or(&blank);
                 let mut fg = palette.resolve(cell.fg, true);
                 let mut bg = palette.resolve(cell.bg, false);
                 if cell.attrs.contains(Attrs::INVERSE) ^ reverse {

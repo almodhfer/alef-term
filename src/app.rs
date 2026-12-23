@@ -216,6 +216,8 @@ pub struct Pane {
     /// The search bar, while open, and the index behind it.
     search: Option<Search>,
     search_index: Index,
+    /// When output not yet searched may be, while the search bar is open.
+    search_due: Option<std::time::Instant>,
     /// The theme picker, while open.
     picker: Option<ThemePicker>,
     /// Bumped whenever the terminal's content changes, so the search index
@@ -258,7 +260,6 @@ pub struct Pane {
 /// Clicks closer together than this on the same cell count as one gesture.
 const MULTI_CLICK: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// Hand a URL to the system's opener.
 /// Follow a link as [`link_target`] allows; false when it is refused.
 fn open_url(url: &str) -> bool {
     use crate::selection::{link_target, LinkTarget};
@@ -278,7 +279,7 @@ fn open_url(url: &str) -> bool {
         }
         None => return false,
     };
-    if let Err(e) = command.spawn() {
+    if let Err(e) = crate::notify::run_detached(&mut command) {
         log::warn!("could not open {url}: {e}");
     }
     true
@@ -397,6 +398,7 @@ impl Pane {
             hover_link: None,
             search: None,
             search_index: Index::default(),
+            search_due: None,
             picker: None,
             epoch: 0,
             clipboard: arboard::Clipboard::new().map_err(|error| {
@@ -1691,14 +1693,10 @@ impl Pane {
             WindowEvent::RedrawRequested => {
                 let t0 = std::time::Instant::now();
                 self.step_scroll();
-                if self.search.is_some() && self.search_index.update(&self.term.grid, self.epoch) {
-                    // Content changed under an open search: keep the hits
-                    // honest without yanking the view around.
-                    if let Some(s) = &mut self.search {
-                        let near = s.current_line();
-                        s.run(&self.search_index, near);
-                    }
-                }
+                // Content may have changed under an open search: keep the hits
+                // honest without yanking the view around.
+                self.search_due = self.search.as_mut()
+                    .and_then(|s| s.refresh(&mut self.search_index, &self.term.grid, self.epoch));
                 let t1 = std::time::Instant::now();
                 let cursor_on = self.blink_on || !self.blinking();
                 let (Some(win), Some(output)) = (&self.window, &mut self.output) else { return };
@@ -1799,6 +1797,12 @@ impl Pane {
     /// Drain output, advance animations, and say when the loop should wake
     /// again for this pane (`None` when it can sleep until an event).
     fn tick(&mut self) -> Option<std::time::Instant> {
+        // The index is two copies of the whole history; keep it only while
+        // the search bar is open.
+        if self.search.is_none() && !self.search_index.is_empty() {
+            self.search_index = Index::default();
+            self.search_due = None;
+        }
         self.drain_pty();
         if self.exited {
             return None;
@@ -1810,6 +1814,12 @@ impl Pane {
             || (self.scroll.target - self.scroll.pos).abs() > 0.01
             || self.renderer.scrollbar_alpha > 0.01 && self.scroll.at_bottom();
         let now = std::time::Instant::now();
+        // Drawing is what searches new output. Not in the middle of an update
+        // the program is holding back, though: that would show half of it.
+        let search_due = self.search_due.filter(|_| !self.frame_hold.holding());
+        if search_due.is_some_and(|due| due <= now) {
+            self.needs_redraw = true;
+        }
         let mut deadline = self.notice.as_ref().map(|(_, until)| *until);
         if deadline.is_some_and(|until| now >= until) {
             self.notice = None;
@@ -1859,6 +1869,11 @@ impl Pane {
         // a crashed program will send nothing more.
         if let Some(hold) = self.frame_hold.deadline() {
             deadline = Some(deadline.map_or(hold, |d| d.min(hold)));
+        }
+        // Once it has passed, the redraw above is what the loop waits for; a
+        // deadline in the past would keep it spinning until then.
+        if let Some(due) = search_due.filter(|&due| due > now && !self.occluded && self.output.is_some()) {
+            deadline = Some(deadline.map_or(due, |d| d.min(due)));
         }
         deadline
     }

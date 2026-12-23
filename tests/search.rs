@@ -175,3 +175,40 @@ fn hits_and_the_bar_are_painted() {
     let border = (0..12).any(|y| buf[y * w + x] == pal.cursor.pack());
     assert!(border, "search bar drawn at the top right");
 }
+
+#[test]
+fn hits_follow_their_text_while_output_streams_under_an_open_search() {
+    let mut t = Terminal::new(4, 40, 50);
+    let mut vt = Vt::new();
+    for i in 0..60 {
+        vt.feed(&mut t, format!("line {i} {}\r\n", if i % 10 == 0 { "needle" } else { "" }).as_bytes());
+    }
+    let mut index = Index::default();
+    let mut search = Search { query: "needle".into(), ..Default::default() };
+    assert_eq!(search.refresh(&mut index, &t.grid, 0), None, "the first search is not delayed");
+    let text = |t: &Terminal, line: usize| {
+        t.grid.line(line as isize).unwrap().cells.iter().map(|c| c.ch).collect::<String>()
+    };
+    let current = text(&t, search.current_line().unwrap());
+
+    // The history is full, so every new line moves the others up by one.
+    let mut waited = false;
+    for i in 1..=25u64 {
+        vt.feed(&mut t, format!("more {i}\r\n").as_bytes());
+        waited |= search.refresh(&mut index, &t.grid, i).is_some();
+        assert!(!search.matches.is_empty());
+        for m in &search.matches {
+            assert!(text(&t, m.line).contains("needle"), "after {i} lines, line {} is not a hit", m.line);
+            assert_eq!(search.spans[m.first].line, m.line);
+        }
+        assert_eq!(text(&t, search.current_line().unwrap()), current, "the current hit stays the same one");
+    }
+    assert!(waited, "output in quick succession is not searched line by line");
+
+    // Once it is due, new output is found.
+    vt.feed(&mut t, b"a new needle\r\n");
+    while let Some(due) = search.refresh(&mut index, &t.grid, 26) {
+        std::thread::sleep(due.saturating_duration_since(std::time::Instant::now()));
+    }
+    assert!(search.matches.iter().any(|m| text(&t, m.line).contains("a new needle")));
+}

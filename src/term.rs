@@ -156,7 +156,7 @@ pub struct Terminal {
     /// An OSC 99 notification still receiving chunks, with its id.
     kitty_notification: Option<(String, Notification)>,
     /// Current OSC 8 hyperlink, applied to printed cells.
-    link: Option<Box<str>>,
+    link: Option<Arc<str>>,
     /// True when charset G0 is the DEC line-drawing set (ESC ( 0).
     dec_graphics: bool,
     tab_stops: Vec<bool>,
@@ -1131,7 +1131,7 @@ impl Perform for Terminal {
                 // OSC 8 ; params ; URI  (empty URI closes the link)
                 self.link = match params.get(2) {
                     Some(uri) if !uri.is_empty() => {
-                        Some(String::from_utf8_lossy(uri).into_owned().into_boxed_str())
+                        Some(Arc::from(String::from_utf8_lossy(uri)))
                     }
                     _ => None,
                 };

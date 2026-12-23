@@ -7,6 +7,7 @@
 
 use crate::color::Color;
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 bitflags::bitflags! {
     #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -41,15 +42,16 @@ pub struct CellExtra {
     /// these freely (shadda + fatha, plus Quranic annotation marks), so this is
     /// a growable list rather than a fixed slot.
     pub marks: Vec<char>,
-    /// OSC 8 hyperlink target.
-    pub link: Option<Box<str>>,
+    /// OSC 8 hyperlink target, shared by every cell of the link.
+    pub link: Option<Arc<str>>,
     /// Underline colour from `SGR 58`; the text colour when unset. Editors
     /// colour diagnostics this way, on a few cells at a time.
     pub underline: Option<Color>,
 }
 
-/// One grid cell. Kept at 24 bytes so a 10k-line scrollback at 200 columns
-/// costs ~48 MB rather than hundreds.
+/// One grid cell, kept at 24 bytes. Lines in the scrollback hold only the cells
+/// up to the end of their text (see [`Row::retire`]), so ten thousand lines
+/// cost what their text does, at most ~48 MB at 200 columns.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Cell {
     pub ch: char,
@@ -107,6 +109,8 @@ impl Cell {
 
 #[derive(Clone, Debug)]
 pub struct Row {
+    /// As many cells as the grid has columns on the screen, but fewer in the
+    /// scrollback, where trailing blanks are dropped.
     pub cells: Vec<Cell>,
     /// Set when the line was broken by autowrap rather than an explicit
     /// newline; needed for reflow and for copy that rejoins wrapped lines.
@@ -127,6 +131,50 @@ impl Row {
             c.reset(bg);
         }
         self.wrapped = false;
+    }
+
+    /// Move this row's text out for the scrollback, without the blanks after
+    /// it: most lines fill a fraction of the window's width. A blank that shows
+    /// something (a background, an underline, inverse video) is kept, and so is
+    /// a wrapped row's full width, which reflow counts on.
+    ///
+    /// `spare` is memory to reuse, unless it is far more than the text needs.
+    /// This row is left blank; only its text has to be written for that.
+    fn retire(&mut self, mut spare: Vec<Cell>) -> Row {
+        // This runs for every line printed, over mostly blank cells, so it
+        // tests whole groups of them without branching.
+        let shows = |c: &Cell| {
+            (c.ch != ' ') | c.extra.is_some() | !matches!(c.bg, Color::Default) | !c.attrs.is_empty()
+        };
+        let mut keep = self.cells.len();
+        if !self.wrapped {
+            while keep >= 8 && !self.cells[keep - 8..keep].iter().fold(false, |any, c| any | shows(c)) {
+                keep -= 8;
+            }
+            while keep > 0 && !shows(&self.cells[keep - 1]) {
+                keep -= 1;
+            }
+        }
+        let wrapped = std::mem::take(&mut self.wrapped);
+        let cols = self.cells.len();
+        if keep * 8 >= cols * 7 {
+            // Nearly full: hand it over whole rather than copy it.
+            let mut cells = std::mem::replace(&mut self.cells, spare);
+            cells.truncate(keep);
+            self.resize(cols);
+            self.reset(Color::Default);
+            return Row { cells, wrapped };
+        }
+        spare.clear();
+        if !(keep..=keep * 2).contains(&spare.capacity()) {
+            spare = Vec::with_capacity(keep);
+        }
+        let (text, blanks) = self.cells.split_at_mut(keep);
+        spare.extend(text.iter_mut().map(std::mem::take));
+        for c in blanks {
+            c.fg = Color::Default;
+        }
+        Row { cells: spare, wrapped }
     }
 
     /// Index of the last non-blank cell, for trimming trailing whitespace on
@@ -222,24 +270,25 @@ impl Grid {
         }
         let keep = to_scrollback && self.max_scrollback > 0;
         for _ in 0..n {
+            let row = &mut self.screen.rows[top];
             if keep {
                 // Once the history is full, the line falling off its far end
-                // becomes the new blank row. Streaming output would otherwise
-                // allocate and free a full row for every line it prints.
-                let mut fresh = if self.scrollback.len() >= self.max_scrollback {
-                    self.scrollback.pop_front().unwrap_or_else(|| Row::new(self.cols))
+                // lends its memory to the new one. Streaming output would
+                // otherwise allocate and free a row for every line it prints.
+                let spare = if self.scrollback.len() >= self.max_scrollback {
+                    self.scrollback.pop_front().map_or_else(Vec::new, |old| old.cells)
                 } else {
-                    Row::new(self.cols)
+                    Vec::new()
                 };
-                fresh.resize(self.cols);
-                fresh.reset(bg);
-                let row = std::mem::replace(&mut self.screen.rows[top], fresh);
-                self.scrollback.push_back(row);
+                self.scrollback.push_back(row.retire(spare));
+                row.resize(self.cols);
+                if bg != Color::Default {
+                    row.reset(bg);
+                }
                 while self.scrollback.len() > self.max_scrollback {
                     self.scrollback.pop_front();
                 }
             } else {
-                let row = &mut self.screen.rows[top];
                 row.resize(self.cols);
                 row.reset(bg);
             }
@@ -367,9 +416,9 @@ impl Grid {
         while self.screen.rows.len() > rows {
             let from_top = self.screen.cursor.row + 1 >= rows;
             if from_top {
-                let row = self.screen.rows.remove(0);
+                let mut row = self.screen.rows.remove(0);
                 if !self.in_alt() && self.max_scrollback > 0 {
-                    self.scrollback.push_back(row);
+                    self.scrollback.push_back(row.retire(Vec::new()));
                 }
                 self.screen.cursor.row = self.screen.cursor.row.saturating_sub(1);
             } else {
@@ -452,7 +501,7 @@ impl Grid {
             let mut first = true;
             while first || it.peek().is_some() {
                 first = false;
-                let mut cells: Vec<Cell> = Vec::with_capacity(cols);
+                let mut cells: Vec<Cell> = Vec::with_capacity(cols.min(it.len()));
                 while cells.len() < cols {
                     match it.peek() {
                         None => break,
@@ -461,7 +510,9 @@ impl Grid {
                     }
                 }
                 let wrapped = it.peek().is_some();
-                cells.resize(cols, Cell::default());
+                if wrapped {
+                    cells.resize(cols, Cell::default());
+                }
                 new_rows.push(Row { cells, wrapped });
             }
         }
@@ -506,6 +557,9 @@ impl Grid {
         let visible = (total - first_on_screen).min(rows);
         let mut rest = new_rows.split_off(first_on_screen);
         rest.truncate(visible);
+        for row in &mut rest {
+            row.resize(cols);
+        }
         rest.resize_with(rows, || Row::new(cols));
         self.scrollback = new_rows.into();
         let dropped = self.scrollback.len().saturating_sub(self.max_scrollback);

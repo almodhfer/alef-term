@@ -10,6 +10,7 @@
 use crate::grid::{Attrs, Grid};
 use crate::selection::Span;
 use memchr::memmem;
+use std::time::{Duration, Instant};
 
 /// Where a row's text starts in the flattened string.
 #[derive(Clone, Copy)]
@@ -52,13 +53,22 @@ impl Index {
     /// Rebuild if the grid changed since the last build. `epoch` is the
     /// caller's count of content changes; the rest is read from the grid.
     pub fn update(&mut self, grid: &Grid, epoch: u64) -> bool {
-        let key = (grid.scrolled, grid.scrollback.len(), grid.rows, grid.cols, epoch);
+        let key = Self::key(grid, epoch);
         if self.key == Some(key) {
             return false;
         }
         self.build(grid);
         self.key = Some(key);
         true
+    }
+
+    fn key(grid: &Grid, epoch: u64) -> (u64, usize, usize, usize, u64) {
+        (grid.scrolled, grid.scrollback.len(), grid.rows, grid.cols, epoch)
+    }
+
+    /// Lines that had left the history when the index was built.
+    fn gone(&self) -> u64 {
+        self.key.map_or(0, |(scrolled, history, ..)| scrolled.saturating_sub(history as u64))
     }
 
     /// Flatten the grid.
@@ -182,7 +192,15 @@ pub struct Search {
     pub spans: Vec<Span>,
     /// Index into `matches` of the hit the view is on.
     pub current: Option<usize>,
+    /// Lines that had left the history when `spans` were counted.
+    pub gone: u64,
+    /// The earliest the history may be searched again on its own account.
+    pub due: Option<Instant>,
 }
+
+/// Output under an open search bar re-indexes the history at most this
+/// fraction of the time (one part in so many), however long the history is.
+const REFRESH_SHARE: u32 = 10;
 
 impl Search {
     /// Spans of the current hit, for the stronger highlight.
@@ -201,6 +219,7 @@ impl Search {
     /// Re-run the query and land on the hit nearest `near` (a line), or the
     /// last one when there is no preference — search starts from the bottom.
     pub fn run(&mut self, index: &Index, near: Option<usize>) {
+        self.gone = index.gone();
         let (matches, spans) = index.find(&self.query);
         self.matches = matches;
         self.spans = spans;
@@ -216,6 +235,52 @@ impl Search {
                 None => Some(self.matches.len() - 1),
             }
         };
+    }
+
+    /// Keep the hits right while output arrives under the open search bar.
+    /// Returns when to call again, if some output has yet to be searched.
+    ///
+    /// Indexing takes time in proportion to the history, so doing it for every
+    /// frame would make a long session stutter. Between refreshes the hits
+    /// move along with their lines, and only new output waits.
+    pub fn refresh(&mut self, index: &mut Index, grid: &Grid, epoch: u64) -> Option<Instant> {
+        if index.key == Some(Index::key(grid, epoch)) {
+            return None;
+        }
+        let resized = index.key.is_none_or(|(_, _, rows, cols, _)| (rows, cols) != (grid.rows, grid.cols));
+        let start = Instant::now();
+        self.follow(grid.scrolled.saturating_sub(grid.scrollback.len() as u64));
+        if let Some(due) = self.due.filter(|&due| start < due && !resized) {
+            return Some(due);
+        }
+        let near = self.current_line();
+        index.update(grid, epoch);
+        self.run(index, near);
+        let took = start.elapsed();
+        self.due = Some(start + took + (took * REFRESH_SHARE).max(Duration::from_millis(1)));
+        None
+    }
+
+    /// Move the hits up by the lines that have left the history since they
+    /// were found, dropping those that left with them.
+    fn follow(&mut self, gone: u64) {
+        let by = gone.saturating_sub(self.gone) as usize;
+        self.gone = gone;
+        if by == 0 {
+            return;
+        }
+        let lost = self.matches.partition_point(|m| m.line < by);
+        let lost_spans = self.matches.get(lost).map_or(self.spans.len(), |m| m.first);
+        self.matches.drain(..lost);
+        self.spans.drain(..lost_spans);
+        for m in &mut self.matches {
+            m.line -= by;
+            m.first -= lost_spans;
+        }
+        for s in &mut self.spans {
+            s.line -= by;
+        }
+        self.current = self.current.map(|i| i.saturating_sub(lost)).filter(|_| !self.matches.is_empty());
     }
 
     /// Step to an older (`-1`) or newer (`+1`) hit, wrapping around.

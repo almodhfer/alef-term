@@ -525,7 +525,8 @@ cargo test
 The test suite covers: VT and grid behaviour; the built-in themes, the theme
 picker and saving its choice; font coverage and fallback; the
 Arabic layout itself (reordering, ligatures, diacritics, bracket mirroring,
-column pinning, cell-grid alignment, joining across a soft wrap); key encoding
+column pinning, cell-grid alignment, even word gaps, joining and direction across
+a soft wrap); what a long session keeps in memory; key encoding
 including the kitty protocol; selection and copy; sixel and kitty graphics
 decoding; mouse event encoding; synchronized output and its watchdog; scroll
 easing, coalescing, and its interaction with incoming output; and end-to-end
@@ -540,6 +541,11 @@ which is how the editor and htop cases above were verified.
 without opening a window, which is handy for eyeballing layout changes.
 Add `-- --theme light --highlights` to check selection, search and dim text in
 a light theme; `OUT=/tmp/theme.ppm` sets the output file.
+`cargo run --release --example word_gaps` measures the gaps between Arabic words
+in each installed font, and `cargo run --release --example soak -- log` runs a
+long session, printing memory and frame times as it goes; `soak -- words`,
+`marks`, `links`, `images`, `tui`, `search` and `tabs` do other kinds of work.
+
 `cargo run --release --example bench` reports frame times for a static screen,
 a screen with one row changed, and a screen with every row changed — the last
 being what a multiplexer produces whenever one pane scrolls, since each row
@@ -578,6 +584,15 @@ monopolize the UI with a multi-megabyte parse pass.
 Input writes run on a separate thread so a child that stops reading cannot
 freeze mouse and keyboard handling.
 
+### Long sessions
+
+Memory levels off once the scrollback is full, and frame times do not grow with
+the age of a session. Lines in the scrollback keep only the cells up to the end
+of their text, 24 bytes each, so ten thousand lines of ordinary output in a
+200-column window add about 25 MB, and at most 48 MB when every line is full.
+Links store their address once however long their text is, and the search index
+is freed when the search bar closes.
+
 ### Search
 
 `Cmd F` opens a bar at the top right, seeded with the selection if there is
@@ -590,7 +605,10 @@ in Arabic search engines — أ إ آ ٱ and ا, ى and ي, ة and ه — so `ا
 `أحمد`; a hit broken by the margin is still found and highlighted on both
 rows. The grid is flattened into one string and searched with a SIMD
 substring finder: forty thousand lines index in about 15 ms, only when the
-content changed, and a query over them takes a millisecond or two.
+content changed, and a query over them takes a millisecond or two. While output
+streams under an open search bar, indexing gets at most about a tenth of the
+time: hits already found move with their lines, and new ones appear a moment
+later.
 
 ### Rendering
 

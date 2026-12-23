@@ -70,12 +70,13 @@ pub fn selected_text(term: &Terminal, sel: Selection) -> String {
     for abs_line in a.0..=b.0 {
         let Some(row) = term.grid.line(abs_line as isize) else { continue };
         let mut line = String::new();
-        let mut any = false;
+        // Asked of the columns rather than the cells: a blank line in the
+        // scrollback has no cells, and still is a line.
+        let any = (0..term.grid.cols).any(|i| sel.contains(abs_line, i));
         for (i, cell) in row.cells.iter().enumerate() {
             if !sel.contains(abs_line, i) {
                 continue;
             }
-            any = true;
             if cell.attrs.contains(Attrs::WIDE_SPACER) {
                 continue;
             }

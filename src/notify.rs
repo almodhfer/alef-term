@@ -7,17 +7,19 @@ use std::process::{Command, Stdio};
 /// Show a notification without waiting for it. A failure is logged, not
 /// reported: the program asked for a courtesy, not a result.
 pub fn show(title: &str, body: &str) {
-    let mut cmd = command(title, body);
-    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    match cmd.spawn() {
-        // Reap it off the event loop, so it never lingers as a zombie.
-        Ok(mut child) => {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-        }
-        Err(e) => log::warn!("could not show a notification: {e}"),
+    if let Err(e) = run_detached(&mut command(title, body)) {
+        log::warn!("could not show a notification: {e}");
     }
+}
+
+/// Start a helper program and forget about it.
+pub fn run_detached(cmd: &mut Command) -> std::io::Result<()> {
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+    // Reap it off the event loop, so it never lingers as a zombie.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 /// The command that shows a notification on this platform.
