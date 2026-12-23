@@ -19,6 +19,43 @@ impl Image {
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Image { id, width, height, rgba }
     }
+
+    /// Whether every pixel hides what is behind it.
+    pub fn is_opaque(&self) -> bool {
+        self.rgba.chunks_exact(4).all(|px| px[3] == 255)
+    }
+
+    /// This image resized, each new pixel averaging the ones it covers.
+    pub fn scaled(&self, width: u32, height: u32) -> Image {
+        // The source pixels under pixel `n` of `to`, at least one.
+        let covered = |n: u32, to: u32, from: u32| {
+            let at = |n: u32| (n as u64 * from as u64 / to as u64) as u32;
+            at(n)..at(n + 1).clamp(at(n) + 1, from)
+        };
+        let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+        for y in 0..height {
+            let rows = covered(y, height, self.height);
+            for x in 0..width {
+                let columns = covered(x, width, self.width);
+                // Weighted by alpha, so transparent pixels lend no colour.
+                let (mut sum, mut alpha) = ([0u64; 3], 0u64);
+                for sy in rows.clone() {
+                    let line = sy as usize * self.width as usize;
+                    for px in self.rgba[(line + columns.start as usize) * 4..(line + columns.end as usize) * 4].chunks_exact(4) {
+                        let a = px[3] as u64;
+                        alpha += a;
+                        for (s, &c) in sum.iter_mut().zip(px) {
+                            *s += c as u64 * a;
+                        }
+                    }
+                }
+                let count = (rows.len() * columns.len()) as u64;
+                rgba.extend(sum.map(|s| s.checked_div(alpha).unwrap_or(0) as u8));
+                rgba.push((alpha / count) as u8);
+            }
+        }
+        Image::new(width, height, rgba)
+    }
 }
 
 /// Upper bounds, so a malformed or hostile stream cannot exhaust memory.

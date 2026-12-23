@@ -648,7 +648,7 @@ impl Renderer {
         }
 
         // --- images, drawn under the cursor but over the text background ---
-        for placed in &term.images {
+        for placed in term.images.iter().filter(|p| p.on_alt == term.grid.in_alt()) {
             // The image is pinned to an absolute line; work out where that
             // lands in the viewport, if anywhere.
             let top_line = term.grid.scrolled.saturating_sub(term.grid.view_offset as u64);

@@ -2,6 +2,8 @@
 
 use crate::color::{Color, Rgb};
 use crate::grid::{Attrs, Cell, Grid, Row, Screen};
+use crate::kitty_graphics::{Command, Delete, Placement};
+use std::sync::Arc;
 use unicode_normalization::UnicodeNormalization;
 use unicode_width::UnicodeWidthChar;
 use vte::{Params, Perform};
@@ -14,8 +16,17 @@ pub struct Placed {
     pub col: usize,
     /// Cell width in pixels at the time it was placed.
     pub cell_w: f32,
-    pub image: crate::sixel::Image,
+    pub image: Arc<crate::sixel::Image>,
+    /// Drawn by a full-screen program, and gone when it leaves.
+    pub on_alt: bool,
+    /// The image and placement ids a program gave it, kitty protocol only.
+    pub ids: Option<(u32, u32)>,
 }
+
+/// Pixels kept for the pictures of one session. Past this the oldest go, so a
+/// long session of plots or video cannot fill memory.
+const MAX_IMAGE_BYTES: usize = 128 << 20;
+const MAX_IMAGES: usize = 256;
 
 bitflags::bitflags! {
     /// DEC private and ANSI modes we actually act on.
@@ -191,37 +202,71 @@ impl Terminal {
 
     /// Handle an APC payload — currently only the kitty graphics protocol.
     pub fn handle_apc(&mut self, payload: &[u8]) {
-        match self.graphics.feed(payload) {
-            crate::kitty_graphics::Command::Display(img) => self.place_image(img),
-            crate::kitty_graphics::Command::Delete(id) => {
-                match id {
-                    Some(_) => {}
-                    None => self.images.clear(),
-                }
-                self.damaged = true;
+        let (command, reply) = self.graphics.feed(payload);
+        self.replies.extend_from_slice(reply.as_bytes());
+        match command {
+            Command::Display(image, placement) => {
+                let image = self.fit_to_cells(image, &placement);
+                self.place_image(image, placement.ids, placement.moves_cursor);
             }
-            crate::kitty_graphics::Command::None => {}
+            Command::Delete(Delete::All) => self.images.clear(),
+            Command::Delete(Delete::Id(id, placement)) => self.images.retain(|p| {
+                !p.ids.is_some_and(|(i, n)| i == id && (placement == 0 || n == placement))
+            }),
+            Command::None => return,
         }
+        self.damaged = true;
     }
 
-    /// Place a decoded image at the cursor and advance past it.
-    fn place_image(&mut self, img: crate::sixel::Image) {
-        let (cw, ch) = self.cell_px;
-        let rows_tall = ((img.height as f32 / ch.max(1.0)).ceil() as usize).max(1);
+    /// Resize an image to the columns and rows the program asked for. With only
+    /// one of them, the other keeps the picture's proportions.
+    fn fit_to_cells(&self, image: Arc<crate::sixel::Image>, p: &Placement) -> Arc<crate::sixel::Image> {
+        let (w, h) = (image.width as f32, image.height as f32);
+        let across = p.columns.map(|c| c as f32 * self.cell_px.0);
+        let down = p.rows.map(|r| r as f32 * self.cell_px.1);
+        let (to_w, to_h) = match (across, down) {
+            (None, None) => return image,
+            (Some(x), Some(y)) => (x, y),
+            (Some(x), None) => (x, x * h / w),
+            (None, Some(y)) => (y * w / h, y),
+        };
+        let (to_w, to_h) = (to_w.round().max(1.0), to_h.round().max(1.0));
+        if (to_w, to_h) == (w, h) || to_w * to_h > crate::kitty_graphics::MAX_PIXELS as f32 {
+            return image;
+        }
+        Arc::new(image.scaled(to_w as u32, to_h as u32))
+    }
+
+    /// Place a decoded image at the cursor and, normally, advance past it.
+    fn place_image(&mut self, image: Arc<crate::sixel::Image>, ids: Option<(u32, u32)>, moves_cursor: bool) {
+        let (cell_w, cell_h) = self.cell_px;
+        let rows_tall = ((image.height as f32 / cell_h).ceil() as usize).max(1);
         let col = self.grid.screen.cursor.col;
         let line = self.grid.scrolled + self.grid.screen.cursor.row as u64;
+        let on_alt = self.grid.in_alt();
 
-        // Bound how many images we retain; old ones are dropped oldest-first.
-        if self.images.len() >= 256 {
-            self.images.remove(0);
+        // A picture drawn over an earlier one hides it for good, as each frame
+        // of a video or a refreshed plot does. A placement shown again moves.
+        let opaque = image.is_opaque();
+        self.images.retain(|p| {
+            let covered = opaque && p.on_alt == on_alt && (p.line, p.col) == (line, col)
+                && p.image.width <= image.width && p.image.height <= image.height;
+            let moved = ids.is_some_and(|(_, placement)| placement != 0) && p.ids == ids;
+            !covered && !moved
+        });
+        self.images.push(Placed { line, col, cell_w, image, on_alt, ids });
+        let mut bytes: usize = self.images.iter().map(|p| p.image.rgba.len()).sum();
+        while self.images.len() > MAX_IMAGES || (bytes > MAX_IMAGE_BYTES && self.images.len() > 1) {
+            bytes -= self.images.remove(0).image.rgba.len();
         }
-        self.images.push(Placed { line, col, cell_w: cw, image: img });
 
         // The cursor moves below the image, scrolling if it runs off the bottom.
-        for _ in 0..rows_tall {
-            self.linefeed();
+        if moves_cursor {
+            for _ in 0..rows_tall {
+                self.linefeed();
+            }
+            self.grid.screen.cursor.col = 0;
         }
-        self.grid.screen.cursor.col = 0;
         self.damaged = true;
     }
 
@@ -231,10 +276,14 @@ impl Terminal {
         self.cell_px = (w.max(1.0), h.max(1.0));
     }
 
-    /// Drop images that have scrolled beyond the retained scrollback.
+    /// Drop images whose last row has left the scrollback.
     pub fn prune_images(&mut self) {
-        let oldest = self.grid.scrolled.saturating_sub(self.grid.max_scrollback as u64);
-        self.images.retain(|p| p.line + 64 >= oldest);
+        if self.images.is_empty() {
+            return;
+        }
+        let oldest = self.grid.scrolled.saturating_sub(self.grid.scrollback.len() as u64);
+        let cell_h = self.cell_px.1;
+        self.images.retain(|p| p.line + (p.image.height as f32 / cell_h).ceil() as u64 > oldest);
     }
 
     /// Prompt lines still within reach of the scrollback, oldest first.
@@ -420,6 +469,7 @@ impl Terminal {
     fn leave_alt_screen(&mut self) {
         if let Some(primary) = self.grid.alt.take() {
             self.grid.screen = primary;
+            self.images.retain(|p| !p.on_alt);
         }
         self.grid.view_offset = 0;
     }
@@ -905,7 +955,7 @@ impl Perform for Terminal {
         // Sixel is `DCS <params> q` with no intermediate. `DCS $ q` is DECRQSS
         // asking for a setting back, and shares the same final byte — checking
         // only that would turn every status request into a broken image.
-        self.dcs.clear();
+        self.dcs = Vec::new();
         self.dcs_is_sixel = action == 'q' && intermediates.is_empty();
     }
 
@@ -918,14 +968,13 @@ impl Perform for Terminal {
     }
 
     fn unhook(&mut self) {
+        let data = std::mem::take(&mut self.dcs);
         if !self.dcs_is_sixel {
-            self.dcs.clear();
             return;
         }
-        let data = std::mem::take(&mut self.dcs);
         self.dcs_is_sixel = false;
         let Some(img) = crate::sixel::decode(&data) else { return };
-        self.place_image(img);
+        self.place_image(Arc::new(img), None, true);
     }
 
     fn osc_dispatch(&mut self, params: &[&[u8]], bell_terminated: bool) {
@@ -1151,6 +1200,11 @@ impl Perform for Terminal {
             'J' => {
                 let (row, col) = (self.grid.screen.cursor.row, self.grid.screen.cursor.col);
                 let (rows, cols) = (self.rows(), self.cols());
+                if arg(0) == 2 || arg(0) == 3 || (arg(0) == 0 && (row, col) == (0, 0)) {
+                    // The whole screen is erased, pictures included.
+                    let (top, alt) = (self.grid.scrolled, self.grid.in_alt());
+                    self.images.retain(|p| p.on_alt != alt || p.line < top);
+                }
                 match arg(0) {
                     0 => {
                         self.erase_in_row(row, col..cols);
@@ -1492,14 +1546,22 @@ pub struct Vt {
     in_apc: bool,
     /// Trailing ESC held back in case it begins an APC introducer.
     held_esc: bool,
+    /// The ESC ending an APC has been read, but not yet its backslash.
+    skip_backslash: bool,
 }
 
 impl Vt {
     pub fn new() -> Self {
-        Vt { parser: vte::Parser::new(), apc: Vec::new(), in_apc: false, held_esc: false }
+        Vt { parser: vte::Parser::new(), apc: Vec::new(), in_apc: false, held_esc: false, skip_backslash: false }
     }
 
     pub fn feed(&mut self, term: &mut Terminal, bytes: &[u8]) {
+        self.parse(term, bytes);
+        // Here rather than on a timer, so output alone keeps memory level.
+        term.prune_images();
+    }
+
+    fn parse(&mut self, term: &mut Terminal, bytes: &[u8]) {
         let mut rest = bytes;
         // A held ESC from the previous chunk: decide now what it introduced.
         if self.held_esc {
@@ -1515,22 +1577,20 @@ impl Vt {
         }
 
         while !rest.is_empty() {
+            if std::mem::take(&mut self.skip_backslash) && rest[0] == b'\\' {
+                rest = &rest[1..];
+                continue;
+            }
             if self.in_apc {
                 // Collect until ESC \ (or a bare BEL, which some emitters use).
                 match rest.iter().position(|&b| b == 0x1b || b == 0x07) {
                     Some(i) => {
                         self.push_apc(&rest[..i]);
-                        if rest[i] == 0x07 {
-                            rest = &rest[i + 1..];
-                        } else if i + 1 < rest.len() {
-                            rest = &rest[i + 2..]; // skip ESC and the following byte
-                        } else {
-                            // ESC at the very end of the chunk: treat it as the
-                            // terminator rather than stalling the image until
-                            // more bytes happen to arrive.
-                            self.finish_apc(term);
-                            break;
-                        }
+                        // The backslash after ESC may only come with the next
+                        // chunk. The image need not wait for it, but it must
+                        // not be printed when it does.
+                        self.skip_backslash = rest[i] == 0x1b;
+                        rest = &rest[i + 1..];
                         self.finish_apc(term);
                     }
                     None => {

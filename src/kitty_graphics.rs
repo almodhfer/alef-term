@@ -4,17 +4,41 @@
 //! A payload may be split across several such sequences, chained with `m=1` on
 //! every chunk but the last.
 
+//!
+//! Images sent in the stream are supported, raw or PNG, compressed or not, shown
+//! at once or stored and placed later, at their own size or scaled to a box of
+//! cells. Files, shared memory, animation and Unicode placeholders are not, and
+//! a program that asks for them is told so, which is how it knows to fall back.
+
 use crate::sixel::Image;
 use std::collections::HashMap;
+use std::io::Read;
+use std::sync::Arc;
 
 /// What a decoded command asks the terminal to do.
 pub enum Command {
     /// Display this image at the cursor.
-    Display(Image),
-    /// Forget stored images. `None` clears everything.
-    Delete(Option<u32>),
+    Display(Arc<Image>, Placement),
+    /// Take images off the screen.
+    Delete(Delete),
     /// Nothing to do yet — a chunk was stored, or the command was ignored.
     None,
+}
+
+/// How an image is to be shown.
+pub struct Placement {
+    /// The image and placement ids, when the program named the image.
+    pub ids: Option<(u32, u32)>,
+    /// The box of cells to scale it to; its own size when neither is set.
+    pub columns: Option<u32>,
+    pub rows: Option<u32>,
+    pub moves_cursor: bool,
+}
+
+pub enum Delete {
+    All,
+    /// An image id, and one of its placements, or 0 for all of them.
+    Id(u32, u32),
 }
 
 #[derive(Default)]
@@ -22,13 +46,18 @@ pub struct Decoder {
     /// Payload accumulated from `m=1` chunks, with the keys of the first chunk.
     pending: Vec<u8>,
     pending_keys: HashMap<String, String>,
-    /// Images transmitted but not yet displayed, by id.
-    stored: HashMap<u32, Image>,
+    /// Whether a chunked transfer is under way, even if nothing arrived yet.
+    receiving: bool,
+    /// Images kept for placing by id, oldest first.
+    stored: Vec<(u32, Arc<Image>)>,
 }
 
 /// Payload and pixel-count ceilings, so a malformed stream cannot exhaust memory.
 const MAX_PAYLOAD: usize = 32 << 20;
-const MAX_PIXELS: usize = 16 << 20;
+pub const MAX_PIXELS: usize = 16 << 20;
+/// Ceilings on stored images; past them the oldest are forgotten.
+const MAX_STORED: usize = 64;
+const MAX_STORED_BYTES: usize = 64 << 20;
 
 fn parse_keys(s: &str) -> HashMap<String, String> {
     s.split(',')
@@ -43,79 +72,140 @@ fn num(keys: &HashMap<String, String>, k: &str) -> Option<u32> {
     keys.get(k)?.parse().ok()
 }
 
+/// The answer to a command, for programs that named the image and did not ask
+/// for silence (`q=1` for successes, `q=2` for failures too).
+fn reply(keys: &HashMap<String, String>, result: Result<(), &str>) -> String {
+    let quiet = num(keys, "q").unwrap_or(0);
+    let Some(id) = num(keys, "i").filter(|&i| i > 0) else { return String::new() };
+    if quiet >= 2 || (quiet == 1 && result.is_ok()) {
+        return String::new();
+    }
+    let placement = num(keys, "p").filter(|&p| p > 0).map_or(String::new(), |p| format!(",p={p}"));
+    format!("\x1b_Gi={id}{placement};{}\x1b\\", result.err().unwrap_or("OK"))
+}
+
 impl Decoder {
-    /// Feed one APC payload (everything between `ESC _` and `ESC \`).
-    pub fn feed(&mut self, apc: &[u8]) -> Command {
+    /// Feed one APC payload (everything between `ESC _` and `ESC \`). Returns
+    /// what to do and what to send back, which is often nothing.
+    pub fn feed(&mut self, apc: &[u8]) -> (Command, String) {
+        let nothing = (Command::None, String::new());
         // Only `G` is ours; other APC users are left alone.
-        let Some(body) = apc.strip_prefix(b"G") else { return Command::None };
+        let Some(body) = apc.strip_prefix(b"G") else { return nothing };
         let body = std::str::from_utf8(body).unwrap_or("");
-        let (control, payload) = match body.split_once(';') {
-            Some((c, p)) => (c, p),
-            None => (body, ""),
-        };
+        let (control, payload) = body.split_once(';').unwrap_or((body, ""));
         let keys = parse_keys(control);
 
-        if keys.get("a").map(|s| s.as_str()) == Some("d") {
-            let id = num(&keys, "i");
-            if id.is_none() {
-                self.stored.clear();
-            } else if let Some(i) = id {
-                self.stored.remove(&i);
-            }
-            return Command::Delete(id);
+        if !self.receiving && keys.get("a").is_some_and(|a| a == "d") {
+            return (self.delete(&keys), String::new());
         }
 
-        // Accumulate chunks. `m=1` means more is coming.
-        let more = num(&keys, "m").unwrap_or(0) == 1;
-        if self.pending.is_empty() {
-            self.pending_keys = keys.clone();
+        // Accumulate chunks. `m=1` means more is coming. The action comes from
+        // the *first* chunk: a continuation carries only `m`, so reading it
+        // from the chunk in hand would turn a display into a transmit.
+        let more = num(&keys, "m") == Some(1);
+        if !self.receiving {
+            self.pending_keys = keys;
         }
+        self.receiving = more;
         if self.pending.len() + payload.len() > MAX_PAYLOAD {
-            self.pending.clear();
-            self.pending_keys.clear();
-            return Command::None;
+            self.pending = Vec::new();
+            return nothing;
         }
         self.pending.extend_from_slice(payload.as_bytes());
         if more {
-            return Command::None;
+            return nothing;
         }
-
-        // The action comes from the *first* chunk: a continuation carries only
-        // `m=0`, so reading it from the chunk in hand would silently turn a
-        // display into a transmit.
         let keys = std::mem::take(&mut self.pending_keys);
-        let action = keys.get("a").map(|s| s.as_str()).unwrap_or("t");
         let encoded = std::mem::take(&mut self.pending);
-        let Some(bytes) = base64_decode(&encoded) else { return Command::None };
-
-        let format = num(&keys, "f").unwrap_or(32);
-        let img = match format {
-            100 => decode_png(&bytes),
-            24 => raw_to_rgba(&bytes, &keys, 3),
-            32 => raw_to_rgba(&bytes, &keys, 4),
-            _ => None,
-        };
-        let Some(img) = img else { return Command::None };
-
-        match action {
-            // Transmit only: keep it for a later placement.
-            "t" => {
-                if let Some(id) = num(&keys, "i") {
-                    if self.stored.len() < 64 {
-                        self.stored.insert(id, img);
-                    }
-                }
-                Command::None
-            }
-            // Transmit and display, or place a stored image.
-            _ => Command::Display(img),
+        match self.run(&keys, &encoded) {
+            Ok(command) => (command, reply(&keys, Ok(()))),
+            Err(e) => (Command::None, reply(&keys, Err(e))),
         }
     }
 
-    /// Look up an image transmitted earlier.
-    pub fn take_stored(&mut self, id: u32) -> Option<Image> {
-        self.stored.remove(&id)
+    fn run(&mut self, keys: &HashMap<String, String>, encoded: &[u8]) -> Result<Command, &'static str> {
+        let id = num(keys, "i").filter(|&i| i > 0);
+        let placement = Placement {
+            ids: id.map(|id| (id, num(keys, "p").unwrap_or(0))),
+            columns: num(keys, "c").filter(|&n| n > 0),
+            rows: num(keys, "r").filter(|&n| n > 0),
+            moves_cursor: num(keys, "C") != Some(1),
+        };
+        if num(keys, "U") == Some(1) {
+            return Err("ENOTSUP:Unicode placeholders are not supported");
+        }
+        match keys.get("a").map_or("t", String::as_str) {
+            // Asks whether an image like this would work. It must not appear.
+            "q" => decode(keys, encoded).map(|_| Command::None),
+            "t" => {
+                self.store(id, Arc::new(decode(keys, encoded)?));
+                Ok(Command::None)
+            }
+            "T" => {
+                let image = Arc::new(decode(keys, encoded)?);
+                self.store(id, image.clone());
+                Ok(Command::Display(image, placement))
+            }
+            "p" => {
+                let found = self.stored.iter().find(|(i, _)| Some(*i) == id);
+                let (_, image) = found.ok_or("ENOENT:no image with that id")?;
+                Ok(Command::Display(image.clone(), placement))
+            }
+            _ => Err("ENOTSUP:animation is not supported"),
+        }
     }
+
+    fn store(&mut self, id: Option<u32>, image: Arc<Image>) {
+        let Some(id) = id else { return };
+        self.stored.retain(|(i, _)| *i != id);
+        self.stored.push((id, image));
+        let mut bytes: usize = self.stored.iter().map(|(_, i)| i.rgba.len()).sum();
+        while self.stored.len() > MAX_STORED || (bytes > MAX_STORED_BYTES && self.stored.len() > 1) {
+            bytes -= self.stored.remove(0).1.rgba.len();
+        }
+    }
+
+    /// Upper-case selectors also forget the image data. Deleting by position or
+    /// stacking order is not supported, and leaves everything where it is.
+    fn delete(&mut self, keys: &HashMap<String, String>) -> Command {
+        let what = keys.get("d").map_or("a", String::as_str);
+        match (what, num(keys, "i")) {
+            ("a" | "A", _) => {
+                if what == "A" {
+                    self.stored.clear();
+                }
+                Command::Delete(Delete::All)
+            }
+            ("i" | "I", Some(id)) => {
+                if what == "I" {
+                    self.stored.retain(|(i, _)| *i != id);
+                }
+                Command::Delete(Delete::Id(id, num(keys, "p").unwrap_or(0)))
+            }
+            _ => Command::None,
+        }
+    }
+}
+
+fn decode(keys: &HashMap<String, String>, encoded: &[u8]) -> Result<Image, &'static str> {
+    if keys.get("t").is_some_and(|t| t != "d") {
+        return Err("ENOTSUP:only images sent in the stream are supported");
+    }
+    let mut bytes = base64_decode(encoded).ok_or("EINVAL:bad base64")?;
+    if keys.get("o").is_some_and(|o| o == "z") {
+        let mut raw = Vec::new();
+        // Stops at the largest image allowed, whatever the data expands to.
+        flate2::read::ZlibDecoder::new(&bytes[..]).take(MAX_PIXELS as u64 * 4)
+            .read_to_end(&mut raw).map_err(|_| "EINVAL:bad compressed data")?;
+        bytes = raw;
+    }
+    match num(keys, "f").unwrap_or(32) {
+        100 => decode_png(&bytes),
+        24 => raw_to_rgba(&bytes, keys, 3),
+        32 => raw_to_rgba(&bytes, keys, 4),
+        _ => None,
+    }
+    .ok_or("EINVAL:not a usable image")
 }
 
 fn raw_to_rgba(bytes: &[u8], keys: &HashMap<String, String>, channels: usize) -> Option<Image> {
@@ -136,7 +226,10 @@ fn raw_to_rgba(bytes: &[u8], keys: &HashMap<String, String>, channels: usize) ->
 }
 
 fn decode_png(bytes: &[u8]) -> Option<Image> {
-    let dec = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
+    // PNGs also come with palettes and with 1 to 16 bits a channel. Have them
+    // all expanded to 8, which is what the code below reads.
+    dec.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = dec.read_info().ok()?;
     let info = reader.info();
     let (w, h) = (info.width, info.height);
@@ -157,7 +250,8 @@ fn decode_png(bytes: &[u8]) -> Option<Image> {
         }
         _ => return None,
     };
-    Some(Image::new(w, h, rgba))
+    // The renderers index by width and height, so never hand them less.
+    (rgba.len() == w as usize * h as usize * 4).then(|| Image::new(w, h, rgba))
 }
 
 /// Standard base64, tolerating padding and whitespace.

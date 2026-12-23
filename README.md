@@ -475,6 +475,11 @@ left out of the palette.
   is not supported.
 - **Indic scripts are drawn one syllable per cell.** Devanagari and its
   relatives are legible but look spaced out, as in most terminals.
+- **The kitty graphics protocol is partial.** Images sent in the stream work:
+  raw or PNG, compressed or not, shown at once or stored and placed later, scaled
+  to a box of cells, and deleted by id. Files, shared memory, animation, stacking
+  order, cropping and Unicode placeholders do not. Programs that ask for files,
+  shared memory, animation or placeholders are told so.
 - **IME composition is not drawn.** Committed text from an input method arrives
   correctly, but the text being composed is not shown while it is typed.
 
@@ -495,8 +500,8 @@ block, underline, bar, blinking or steady), a visual bell, desktop notifications
 full-screen programs do not tear mid-repaint, mode reporting (DECRQM) so they
 can detect it, device status reports, mouse
 reporting (click, drag, any-motion, wheel; legacy and SGR), the kitty
-keyboard protocol's disambiguation flag, images via both sixel and the kitty
-graphics protocol, selection and clipboard, and resize propagated to the child
+keyboard protocol's disambiguation flag, images via sixel and part of the kitty
+graphics protocol (see above), selection and clipboard, and resize propagated to the child
 via `TIOCSWINSZ`. Resizing reflows: rows broken by autowrap are joined back into
 the lines the program wrote and re-broken at the new width, in the screen and
 the scrollback, with the cursor and any images following their text. Explicit
@@ -506,6 +511,10 @@ Images — sixel, or the kitty graphics protocol — are pinned to the line they
 were drawn on, so they scroll with their text:
 
 ![sixel](docs/sixel.png)
+
+They go when their line leaves the scrollback, when the screen is cleared, when
+another picture covers them, or, for a full-screen program's, when it exits. A
+session keeps at most 256 of them and 128 MB of pixels; past that the oldest go.
 
 ## Testing
 

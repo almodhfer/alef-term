@@ -54,6 +54,7 @@ dependencies = [
  "arboard",
  "bitflags 2.13.1",
  "env_logger",
+ "flate2",
  "fontdb",
  "libc",
  "log",
