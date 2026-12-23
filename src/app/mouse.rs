@@ -39,12 +39,16 @@ impl Pane {
     /// A button pressed or released: on a tab, for the program, or to select.
     pub(super) fn mouse_button(&mut self, state: ElementState, button: MouseButton) {
         if self.commands.is_some() || self.picker.is_some() { return; }
-        if let Some(index) = self.tab_at(self.pointer) {
+        // A drag that ends over the tab bar still has to end.
+        let ends_drag = state == ElementState::Released && self.mouse_held.is_some();
+        if let Some(index) = self.tab_at(self.pointer).filter(|_| !ends_drag) {
             if state == ElementState::Pressed && button == MouseButton::Left {
                 self.request = Some(Request::ShowTab(index));
             }
             return;
         }
+        // Output may have moved the text since the pointer last did.
+        self.mouse_at = self.hit_test(self.pointer);
         // Cmd-click (Ctrl-click on Linux) follows a link even while a
         // program such as tmux has the mouse; mouse reports cannot
         // carry Cmd anyway.

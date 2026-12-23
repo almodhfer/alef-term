@@ -340,6 +340,7 @@ impl App {
         }
         let output = self.panes[from].output.take();
         let (focused, modifiers, occluded) = (self.panes[from].focused, self.panes[from].modifiers, self.panes[from].occluded);
+        let scale = self.panes[from].scale;
         if focused {
             self.panes[from].set_focus(false);
         }
@@ -352,7 +353,11 @@ impl App {
         if focused {
             pane.set_focus(true);
         }
-        // The window may have been resized while this tab was hidden.
+        // The window may have been resized, or moved to a screen with another
+        // scale, while this tab was hidden.
+        if pane.scale != scale {
+            pane.set_display_scale(scale);
+        }
         pane.reflow();
         if let Some(w) = &pane.window {
             w.request_redraw();

@@ -67,3 +67,16 @@ fn decimals_and_arabic_alternatives_are_not_paths() {
     assert_eq!(visual("src/ملف مرحبا"), "src/ابحرم فلم");
     assert_eq!(visual("تقرير.pdf مرحبا"), "ريرقت.pdf ابحرم");
 }
+
+#[test]
+fn a_sentence_that_wraps_just_before_a_space_keeps_its_direction() {
+    // 10 columns: the first row ends with the word, so the second starts with
+    // the blank after it.
+    let drawn = rows("افتح الملف README ثم", 3, 10);
+    assert_eq!(drawn[1], " مث README");
+    // The same once the first row is above the screen.
+    let drawn = rows("افتح الملف README ثم\r\n\n", 3, 10);
+    assert_eq!(drawn[0], " مث README");
+    // Two blanks set off a column of their own, which reads by its own words.
+    assert_eq!(rows("افتح الملف  README ثم", 3, 10)[1], "  README ث");
+}

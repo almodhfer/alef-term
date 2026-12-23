@@ -123,7 +123,29 @@ impl Row {
     }
 
     pub fn resize(&mut self, cols: usize) {
+        let cut = cols < self.cells.len();
         self.cells.resize(cols, Cell::default());
+        if cut {
+            self.drop_cut_wide();
+        }
+    }
+
+    /// Blank a double-width character whose second half fell off the end.
+    pub fn drop_cut_wide(&mut self) {
+        if let Some(last) = self.cells.last_mut().filter(|c| c.attrs.contains(Attrs::WIDE_LEADING)) {
+            last.reset(last.bg);
+        }
+    }
+
+    /// Make column `col` a safe place to cut or overwrite: a double-width
+    /// character standing across it is blanked, not left as half of itself.
+    #[inline]
+    pub fn split_at(&mut self, col: usize) {
+        if col > 0 && self.cells.get(col).is_some_and(|c| c.attrs.contains(Attrs::WIDE_SPACER)) {
+            for c in &mut self.cells[col - 1..=col] {
+                c.reset(c.bg);
+            }
+        }
     }
 
     pub fn reset(&mut self, bg: Color) {
@@ -180,7 +202,9 @@ impl Row {
     /// Index of the last non-blank cell, for trimming trailing whitespace on
     /// copy and for cheap dirty comparisons.
     pub fn trimmed_len(&self) -> usize {
-        self.cells.iter().rposition(|c| !c.is_blank()).map_or(0, |i| i + 1)
+        // The second half of a wide character looks blank and is not.
+        let text = |c: &Cell| !c.is_blank() || c.attrs.contains(Attrs::WIDE_SPACER);
+        self.cells.iter().rposition(text).map_or(0, |i| i + 1)
     }
 }
 
@@ -364,67 +388,77 @@ impl Grid {
         let rows = rows.max(1);
         let cols = cols.max(1);
         let mut map = None;
-        if cols != self.cols {
-            if self.in_alt() {
-                let primary = self.alt.take().expect("in alt");
-                let (primary, m) = self.reflow(primary, rows, cols);
-                self.alt = Some(primary);
-                map = Some(m);
-                Self::clamp_screen(&mut self.screen, rows, cols);
-            } else {
-                let screen = std::mem::replace(&mut self.screen, Screen::new(1, 1));
-                let (screen, m) = self.reflow(screen, rows, cols);
-                self.screen = screen;
-                map = Some(m);
+        // The primary screen is the one with a history, on show or not.
+        let mut alt = None;
+        let primary = match self.alt.take() {
+            Some(primary) => {
+                let mut on_show = std::mem::replace(&mut self.screen, Screen::new(1, 1));
+                Self::clamp_screen(&mut on_show, rows, cols);
+                alt = Some(on_show);
+                primary
             }
+            None => std::mem::replace(&mut self.screen, Screen::new(1, 1)),
+        };
+        let primary = if cols != self.cols {
+            let (screen, m) = self.reflow(primary, rows, cols);
+            map = Some(m);
+            screen
         } else {
-            self.resize_rows(rows);
-        }
-        if let Some(alt) = &mut self.alt {
-            Self::clamp_screen(alt, rows, cols);
+            self.fit_rows(primary, rows)
+        };
+        match alt {
+            Some(on_show) => {
+                self.screen = on_show;
+                self.alt = Some(primary);
+            }
+            None => self.screen = primary,
         }
         while self.scrollback.len() > self.max_scrollback {
             self.scrollback.pop_front();
         }
         self.rows = rows;
         self.cols = cols;
-        self.screen.scroll_top = 0;
-        self.screen.scroll_bot = rows;
-        self.screen.cursor.row = self.screen.cursor.row.min(rows - 1);
-        self.screen.cursor.col = self.screen.cursor.col.min(cols - 1);
         self.view_offset = self.view_offset.min(self.scrollback.len());
         map
     }
 
     /// Height change only: rows keep their text, and the prompt stays put by
     /// pulling lines back from scrollback when growing and retiring them when
-    /// shrinking.
-    fn resize_rows(&mut self, rows: usize) {
+    /// shrinking. `scrolled` moves with them, so a line keeps its number.
+    fn fit_rows(&mut self, mut screen: Screen, rows: usize) -> Screen {
         let cols = self.cols;
-        // Growing: pull lines back off scrollback so the prompt stays put.
-        while self.screen.rows.len() < rows {
-            match (self.scrollback.pop_back(), self.alt.is_some()) {
-                (Some(mut row), false) => {
-                    row.resize(cols);
-                    self.screen.rows.insert(0, row);
-                    self.screen.cursor.row += 1;
-                }
-                _ => self.screen.rows.push(Row::new(cols)),
+        let missing = rows.saturating_sub(screen.rows.len());
+        let pulled = missing.min(self.scrollback.len());
+        let mut back: Vec<Row> = self.scrollback.drain(self.scrollback.len() - pulled..).collect();
+        if pulled > 0 {
+            for row in &mut back {
+                row.resize(cols);
             }
+            back.append(&mut screen.rows);
+            screen.rows = back;
+            self.scrolled = self.scrolled.saturating_sub(pulled as u64);
+            screen.cursor.row += pulled;
+            screen.saved_cursor.row += pulled;
+        }
+        while screen.rows.len() < rows {
+            screen.rows.push(Row::new(cols));
         }
         // Shrinking: retire lines from the top into scrollback.
-        while self.screen.rows.len() > rows {
-            let from_top = self.screen.cursor.row + 1 >= rows;
-            if from_top {
-                let mut row = self.screen.rows.remove(0);
-                if !self.in_alt() && self.max_scrollback > 0 {
-                    self.scrollback.push_back(row.retire(Vec::new()));
-                }
-                self.screen.cursor.row = self.screen.cursor.row.saturating_sub(1);
-            } else {
-                self.screen.rows.pop();
+        while screen.rows.len() > rows {
+            if screen.cursor.row < rows {
+                screen.rows.pop();
+                continue;
             }
+            let mut row = screen.rows.remove(0);
+            if self.max_scrollback > 0 {
+                self.scrollback.push_back(row.retire(Vec::new()));
+            }
+            self.scrolled += 1;
+            screen.cursor.row = screen.cursor.row.saturating_sub(1);
+            screen.saved_cursor.row = screen.saved_cursor.row.saturating_sub(1);
         }
+        Self::clamp_screen(&mut screen, rows, cols);
+        screen
     }
 
     /// Truncate or pad a screen without reflowing it.
@@ -506,7 +540,14 @@ impl Grid {
                     match it.peek() {
                         None => break,
                         Some(c) if cells.len() == cols - 1 && c.attrs.contains(Attrs::WIDE_LEADING) && cols > 1 => break,
-                        Some(_) => cells.push(it.next().unwrap()),
+                        Some(_) => {
+                            let mut cell = it.next().unwrap();
+                            if cols == 1 {
+                                // No room for two halves side by side.
+                                cell.attrs.remove(Attrs::WIDE_LEADING | Attrs::WIDE_SPACER);
+                            }
+                            cells.push(cell);
+                        }
                     }
                 }
                 let wrapped = it.peek().is_some();

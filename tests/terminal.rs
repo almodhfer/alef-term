@@ -732,3 +732,99 @@ fn a_theme_change_is_announced_only_to_programs_that_asked() {
     t.set_palette(Palette::dark());
     assert!(t.replies.is_empty(), "and nothing once it is switched off");
 }
+
+#[test]
+fn titles_and_links_keep_their_semicolons() {
+    assert_eq!(run(2, 20, "\x1b]2;make; make test\x07").title, "make; make test");
+    let t = run(2, 20, "\x1b]8;;https://e.com/a;b=1\x1b\\L\x1b]8;;\x1b\\");
+    assert_eq!(alef_term::selection::url_at(&t, 0, 0).unwrap().1, "https://e.com/a;b=1");
+}
+
+#[test]
+fn rep_repeats_what_was_printed_last_wherever_the_cursor_is() {
+    let t = run(2, 5, "\x1b[1;4Hab\x1b[2b");
+    assert_eq!((line(&t, 0), line(&t, 1)), ("   ab".into(), "bb".into()));
+    assert_eq!(line(&run(2, 10, "漢\x1b[2b"), 0), "漢漢漢");
+}
+
+#[test]
+fn ed_3_clears_the_history_and_not_the_screen() {
+    let t = run(2, 10, "1\r\n2\r\n3\x1b[3J");
+    assert!(t.grid.scrollback.is_empty());
+    assert_eq!((line(&t, 0), line(&t, 1)), ("2".into(), "3".into()));
+}
+
+#[test]
+fn half_a_wide_character_is_never_left_behind() {
+    for (input, left) in [
+        ("漢\x1b[1;2Hx", " x"),
+        ("漢\x1b[1;1Hx", "x"),
+        ("漢a\x1b[1;2H\x1b[K", ""),
+        ("漢ab\x1b[1;2H\x1b[P", " ab"),
+        ("漢ab\x1b[1;2H\x1b[X", "  ab"),
+    ] {
+        let t = run(2, 10, input);
+        let cells = &t.grid.screen.rows[0].cells;
+        assert!(cells.iter().all(|c| !c.attrs.intersects(Attrs::WIDE_LEADING | Attrs::WIDE_SPACER)), "{input:?}");
+        let text: String = cells.iter().map(|c| c.ch).collect();
+        assert_eq!(text.trim_end(), left.trim_end(), "{input:?}");
+    }
+}
+
+#[test]
+fn a_mark_after_a_wide_character_belongs_to_it() {
+    let t = run(2, 10, "漢\u{301}x");
+    assert_eq!(t.grid.screen.rows[0].cells[0].marks(), ['\u{301}']);
+}
+
+#[test]
+fn moving_the_cursor_cancels_a_wrap_that_was_due() {
+    assert_eq!(line(&run(4, 3, "abc\x1b[Ex"), 1), "x");
+    assert_eq!(line(&run(4, 3, "\r\nabc\x1b[Fx"), 0), "x");
+    assert_eq!(line(&run(4, 3, "\r\nabc\x1bMx"), 0), "  x");
+}
+
+#[test]
+fn lines_below_a_scrolling_region_leave_it_alone() {
+    // As with a status line under a region that scrolls.
+    let t = run(6, 5, "top\x1b[1;3r\x1b[5;1H\nx");
+    assert_eq!((line(&t, 0), line(&t, 5)), ("top".into(), "x".into()));
+    let t = run(6, 5, "top\x1b[1;3r\x1b[6;1H\nx");
+    assert_eq!((line(&t, 0), line(&t, 5)), ("top".into(), "x".into()));
+    assert_eq!(line(&run(6, 5, "\x1b[1;3r\x1b[5;1H\x1b[Bx"), 5), "x");
+    assert_eq!(line(&run(6, 5, "\x1b[1;3r\x1b[5;1H\x1b[9Ax"), 0), "x");
+}
+
+#[test]
+fn origin_mode_applies_to_vpa_and_to_the_cursor_report() {
+    let t = run(6, 10, "\x1b[3;5r\x1b[?6h\x1b[2dx\x1b[6n");
+    assert_eq!(line(&t, 3), "x");
+    assert_eq!(t.replies, b"\x1b[2;2R");
+}
+
+#[test]
+fn device_attributes_announce_sixel_and_a_version() {
+    assert_eq!(run(2, 10, "\x1b[c").replies, b"\x1b[?62;4;22c");
+    assert!(run(2, 10, "\x1b[>c").replies.starts_with(b"\x1b[>1;"));
+}
+
+#[test]
+fn commands_with_a_prefix_are_not_taken_for_plain_ones() {
+    // Saving and restoring private modes is not saving the cursor.
+    let t = run(6, 10, "\x1b[2;2H\x1b7\x1b[4;4H\x1b[?1000s\x1b[?1000r\x1b8x");
+    assert_eq!(line(&t, 1), " x");
+    // Asking for the largest sixel image is not scrolling up.
+    assert_eq!(line(&run(3, 10, "one\x1b[?2;1;0S"), 0), "one");
+}
+
+#[test]
+fn an_image_command_cut_short_does_not_eat_the_next_sequence() {
+    for cut in 0..14 {
+        let input = b"\x1b_Gi=1\x1b[31mred";
+        let (mut t, mut vt) = (Terminal::new(2, 20, 100), Vt::new());
+        vt.feed(&mut t, &input[..cut]);
+        vt.feed(&mut t, &input[cut..]);
+        assert_eq!(line(&t, 0), "red", "cut at {cut}");
+        assert_eq!(t.grid.screen.rows[0].cells[0].fg, Color::Indexed(1));
+    }
+}

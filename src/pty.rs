@@ -65,6 +65,12 @@ fn drain_events(rx: &Receiver<PtyEvent>, mut output: impl FnMut(&[u8])) -> Drain
     result
 }
 
+/// A shell to start when `$SHELL` does not name one.
+fn default_shell() -> String {
+    let shells = ["/bin/zsh", "/bin/bash", "/bin/sh"];
+    shells.into_iter().find(|s| Path::new(s).exists()).unwrap_or("/bin/sh").to_string()
+}
+
 pub enum PtyEvent {
     /// A chunk of output from the child.
     Output(Vec<u8>),
@@ -99,7 +105,7 @@ impl Pty {
         let login = program.is_none();
         let shell = match program {
             Some(p) => p.to_string(),
-            None => std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into()),
+            None => std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(default_shell),
         };
         let mut cmd = CommandBuilder::new(&shell);
         if login {

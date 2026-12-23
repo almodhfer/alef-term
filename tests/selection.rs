@@ -2,7 +2,7 @@
 
 use alef_term::font::Fonts;
 use alef_term::layout::Layouter;
-use alef_term::selection::{selected_text, Selection};
+use alef_term::selection::{selected_text, url_at, word_at, Numbering, Selection};
 use alef_term::term::{BidiMode, Terminal, Vt};
 
 fn term(rows: usize, cols: usize, input: &str) -> Terminal {
@@ -225,4 +225,80 @@ fn links_only_open_web_and_mail_and_reveal_files() {
                 "ssh://host", "vscode://file/tmp/x", "/etc/passwd", "file://host"] {
         assert_eq!(link_target(url), None, "{url}");
     }
+}
+
+#[test]
+fn lines_do_not_join_once_the_end_of_the_first_is_gone() {
+    for erase in ["\x1b[H\x1b[2J", "\x1b[H\x1b[K"] {
+        let t = term(4, 5, &format!("aaaaabb{erase}one\r\n\x1b[Ktwo"));
+        assert_eq!(selected_text(&t, sel((0, 0), (1, 4))), "one\ntwo", "{erase:?}");
+    }
+}
+
+#[test]
+fn a_selection_follows_its_text_as_history_is_dropped() {
+    let s = sel((5, 3), (8, 2));
+    assert_eq!(s.follow(4), Some(sel((1, 3), (4, 2))));
+    // Its first lines have gone: what is left starts at the first one kept.
+    assert_eq!(s.follow(7), Some(sel((0, 0), (1, 2))));
+    assert_eq!(s.follow(9), None);
+}
+
+#[test]
+fn a_double_click_takes_a_whole_word_in_any_script() {
+    let word = |text: &str, cell: usize| word_at(&term(2, 40, text), 0, cell).map(|w| (w.start, w.end));
+    assert_eq!(word("漢字 x", 0), Some((0, 4)));
+    assert_eq!(word("漢字 x", 3), Some((0, 4)), "on the second half of a character");
+    assert_eq!(word("مرحبا، نعم", 1), Some((0, 5)));
+    assert_eq!(word("«مرحبا»؟", 2), Some((1, 6)));
+}
+
+#[test]
+fn arabic_punctuation_after_a_link_is_not_part_of_it() {
+    for end in ["،", "؛", "؟", "»", "."] {
+        let t = term(2, 60, &format!("انظر https://example.com/a{end} ثم"));
+        assert_eq!(url_at(&t, 0, 8).unwrap().1, "https://example.com/a", "{end}");
+    }
+}
+
+#[test]
+fn a_selection_stays_on_its_text_through_output_and_a_new_height() {
+    let shell = |history: usize| {
+        let mut t = Terminal::new(8, 10, history);
+        Vt::new().feed(&mut t, (0..20).map(|i| format!("line {i}\r\n")).collect::<String>().as_bytes());
+        t
+    };
+    // With room in the history, and with it full.
+    for history in [100, 10] {
+        for change in [
+            (&|t: &mut Terminal| t.resize(5, 10)) as &dyn Fn(&mut Terminal),
+            &|t| t.resize(12, 10),
+            &|t| Vt::new().feed(t, b"more\r\nand more\r\n"),
+            &|t| Vt::new().feed(t, b"\x1b[3J"),
+        ] {
+            let mut t = shell(history);
+            let line = t.grid.scrollback.len() + 2;
+            let (s, before) = (sel((line, 0), (line, 9)), Numbering::of(&t));
+            change(&mut t);
+            let now = before.follow(s, &t).expect("still there");
+            assert_eq!(selected_text(&t, now), "line 15", "history of {history}");
+        }
+    }
+}
+
+#[test]
+fn a_selection_is_dropped_when_its_text_is_somewhere_else() {
+    let follows = |start: &str, change: &dyn Fn(&mut Terminal)| {
+        let mut t = term(5, 10, "1\r\n2\r\n3\r\n4\r\n5");
+        Vt::new().feed(&mut t, start.as_bytes());
+        let before = Numbering::of(&t);
+        change(&mut t);
+        before.follow(sel((1, 0), (1, 5)), &t).is_some()
+    };
+    // The shell behind a full-screen program gave lines to the history.
+    assert!(!follows("\x1b[?1049h", &|t| t.resize(3, 10)));
+    assert!(follows("\x1b[?1049h", &|t| Vt::new().feed(t, b"more\r\n")));
+    assert!(!follows("", &|t| t.resize(5, 8)), "another width");
+    assert!(!follows("", &|t| Vt::new().feed(t, b"\x1b[?1049h")), "another screen");
+    assert!(!follows("\r\n6", &|t| Vt::new().feed(t, b"\x1bc")), "a reset");
 }

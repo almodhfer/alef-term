@@ -344,7 +344,9 @@ impl Layouter {
             if cell.attrs.contains(Attrs::WIDE_SPACER) {
                 continue;
             }
-            let columns = if cell.attrs.contains(Attrs::WIDE_LEADING) { 2 } else { 1 };
+            // One that has lost its second half has only the one column.
+            let whole = i + 1 < cols && row.cells.get(i + 1).is_some_and(|c| c.attrs.contains(Attrs::WIDE_SPACER));
+            let columns = if cell.attrs.contains(Attrs::WIDE_LEADING) && whole { 2 } else { 1 };
             self.items.push(Item {
                 ch: cell.ch,
                 marks: cell.marks().to_vec(),
@@ -500,9 +502,11 @@ impl Layouter {
                     self.text.push(*m);
                 }
             }
+            // The blank between two words may be what the row above left over.
+            let opens_row = s == 0 || (s == 1 && self.items[0].ch == ' ' && self.items[0].marks.is_empty());
             let base = match mode {
                 BidiMode::Auto => match ctx.base {
-                    Some(rtl) if s == 0 => Some(if rtl { Level::rtl() } else { Level::ltr() }),
+                    Some(rtl) if opens_row => Some(if rtl { Level::rtl() } else { Level::ltr() }),
                     _ => auto_base(&self.text),
                 },
                 BidiMode::ForceLtr => Some(Level::ltr()),

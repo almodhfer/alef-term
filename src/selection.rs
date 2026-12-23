@@ -21,10 +21,61 @@ pub struct Selection {
     pub block: bool,
 }
 
+/// How the lines of a terminal were numbered before output or a new window size
+/// moved them. A selection counts lines from the start of the history.
+pub struct Numbering {
+    size: (usize, usize),
+    in_alt: bool,
+    history: usize,
+    scrolled: u64,
+}
+
+impl Numbering {
+    pub fn of(term: &Terminal) -> Numbering {
+        let g = &term.grid;
+        Numbering { size: (g.rows, g.cols), in_alt: g.in_alt(), history: g.scrollback.len(), scrolled: g.scrolled }
+    }
+
+    /// `selection`, made then, on the same text now. `None` when that text is
+    /// gone, or is no longer where it could be followed to.
+    pub fn follow(&self, selection: Selection, term: &Terminal) -> Option<Selection> {
+        let now = Numbering::of(term);
+        // Another width breaks lines elsewhere, and another screen has other
+        // text. With the size unchanged, counting only ever goes back when the
+        // terminal is reset.
+        let reset = now.scrolled < self.scrolled && now.size == self.size;
+        if now.size.1 != self.size.1 || now.in_alt != self.in_alt || reset {
+            return None;
+        }
+        if now.in_alt {
+            // This screen stands still while the history in front of it may
+            // take lines from the one behind.
+            return (now.history == self.history).then_some(selection);
+        }
+        let gone = |n: &Numbering| n.scrolled.saturating_sub(n.history as u64);
+        selection.follow(gone(&now).saturating_sub(gone(self)) as usize)
+    }
+}
+
 impl Selection {
     /// Endpoints in order, regardless of which way the drag went.
     pub fn bounds(&self) -> ((usize, usize), (usize, usize)) {
         self.normalized()
+    }
+
+    /// The same text after `gone` lines have left the start of the history,
+    /// which renumbers the rest. `None` once all of it has left.
+    pub fn follow(mut self, gone: usize) -> Option<Selection> {
+        if self.normalized().1.0 < gone {
+            return None;
+        }
+        for end in [&mut self.start, &mut self.end] {
+            match end.0.checked_sub(gone) {
+                Some(line) => end.0 = line,
+                None => *end = (0, if self.block { end.1 } else { 0 }),
+            }
+        }
+        Some(self)
     }
 
     fn normalized(&self) -> ((usize, usize), (usize, usize)) {
@@ -116,7 +167,7 @@ pub struct Span {
 /// does; the rest are the shell's own punctuation, so a double click on a
 /// path or an identifier takes the whole thing but not the quotes or
 /// brackets around it.
-const WORD_BREAKS: &str = " \t()[]{}<>'\"`,;|&=";
+const WORD_BREAKS: &str = " \t()[]{}<>'\"`,;|&=،؛؟«»";
 
 fn is_word(c: char) -> bool {
     !WORD_BREAKS.contains(c)
@@ -126,16 +177,20 @@ fn is_word(c: char) -> bool {
 pub fn word_at(term: &Terminal, line: usize, cell: usize) -> Option<Span> {
     let row = term.grid.line(line as isize)?;
     let cells = &row.cells;
-    let at = cells.get(cell)?;
-    if !is_word(at.ch) {
+    // The second half of a wide character is part of it, not a blank.
+    let in_word = |i: usize| match i {
+        1.. if cells[i].attrs.contains(Attrs::WIDE_SPACER) => is_word(cells[i - 1].ch),
+        _ => is_word(cells[i].ch),
+    };
+    if cell >= cells.len() || !in_word(cell) {
         return None;
     }
     let mut start = cell;
-    while start > 0 && is_word(cells[start - 1].ch) {
+    while start > 0 && in_word(start - 1) {
         start -= 1;
     }
     let mut end = cell + 1;
-    while end < cells.len() && is_word(cells[end].ch) {
+    while end < cells.len() && in_word(end) {
         end += 1;
     }
     Some(Span { line, start, end })
@@ -259,7 +314,7 @@ pub fn url_at(term: &Terminal, line: usize, cell: usize) -> Option<(Span, String
         let opened = |o: char| chars[start..end - 1].iter().filter(|x| x.2 == o).count();
         let closed = |k: char| chars[start..end - 1].iter().filter(|x| x.2 == k).count();
         let drop = match c {
-            '.' | ',' | ';' | ':' | '!' | '?' => true,
+            '.' | ',' | ';' | ':' | '!' | '?' | '،' | '؛' | '؟' | '…' | '»' | '”' | '’' => true,
             ')' => closed(')') >= opened('('),
             ']' => closed(']') >= opened('['),
             _ => false,

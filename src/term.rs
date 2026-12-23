@@ -155,6 +155,8 @@ pub struct Terminal {
     pub notifications: Vec<Notification>,
     /// An OSC 99 notification still receiving chunks, with its id.
     kitty_notification: Option<(String, Notification)>,
+    /// The last character printed, for REP to repeat.
+    last_char: Option<char>,
     /// Current OSC 8 hyperlink, applied to printed cells.
     link: Option<Arc<str>>,
     /// True when charset G0 is the DEC line-drawing set (ESC ( 0).
@@ -187,6 +189,7 @@ impl Terminal {
             clipboard_write: None,
             notifications: Vec::new(),
             kitty_notification: None,
+            last_char: None,
             link: None,
             dec_graphics: false,
             tab_stops: default_tabs(cols),
@@ -378,17 +381,27 @@ impl Terminal {
     }
 
     pub fn resize(&mut self, rows: usize, cols: usize) {
-        if let Some(map) = self.grid.resize(rows, cols) {
-            // Images stay with the text they were drawn beside.
-            self.images.retain_mut(|p| match map.map(p.line) {
-                Some(line) => {
-                    p.line = line;
-                    true
-                }
-                None => false,
-            });
+        let top = self.grid.scrolled;
+        let map = self.grid.resize(rows, cols);
+        // Images and prompts stay with the text they were drawn beside. The
+        // alternate screen is not reflowed, so its images keep their rows.
+        let to = self.grid.scrolled;
+        self.images.retain_mut(|p| {
+            let line = if p.on_alt {
+                p.line.checked_sub(top).map(|row| to + row)
+            } else {
+                map.as_ref().map_or(Some(p.line), |map| map.map(p.line))
+            };
+            p.line = line.unwrap_or(p.line);
+            line.is_some()
+        });
+        if let Some(map) = &map {
+            self.prompts = self.prompts.iter().filter_map(|&line| map.map(line)).collect();
         }
-        self.tab_stops = default_tabs(cols);
+        let defaults = default_tabs(cols);
+        let known = self.tab_stops.len().min(cols);
+        self.tab_stops.truncate(known);
+        self.tab_stops.extend_from_slice(&defaults[known..]);
         self.damaged = true;
     }
 
@@ -428,9 +441,10 @@ impl Terminal {
     fn linefeed(&mut self) {
         let bot = self.grid.screen.scroll_bot;
         let bg = self.grid.screen.cursor.bg;
-        if self.grid.screen.cursor.row + 1 >= bot {
+        // Below the scrolling region, as on a status line, nothing scrolls.
+        if self.grid.screen.cursor.row + 1 == bot {
             self.grid.scroll_up(1, bg);
-        } else {
+        } else if self.grid.screen.cursor.row + 1 < self.rows() {
             self.grid.screen.cursor.row += 1;
         }
         self.grid.screen.cursor.pending_wrap = false;
@@ -445,6 +459,26 @@ impl Terminal {
         } else {
             self.grid.screen.cursor.row = self.grid.screen.cursor.row.saturating_sub(1);
         }
+        self.grid.screen.cursor.pending_wrap = false;
+    }
+
+    /// Move `n` rows up, or down when negative, stopping at the edge of the
+    /// scrolling region when the cursor is inside it, else at the screen's.
+    fn move_rows(&mut self, n: isize) {
+        let (top, bot, rows) = (self.grid.screen.scroll_top, self.grid.screen.scroll_bot, self.rows());
+        let cursor = &mut self.grid.screen.cursor;
+        let (first, last) = (if cursor.row >= top { top } else { 0 }, if cursor.row < bot { bot } else { rows } - 1);
+        cursor.row = cursor.row.saturating_add_signed(-n).clamp(first, last);
+        cursor.pending_wrap = false;
+    }
+
+    /// Back to the saved cursor, which may be from before the window shrank.
+    fn restore_cursor(&mut self) {
+        let (rows, cols) = (self.rows(), self.cols());
+        let mut cursor = self.grid.screen.saved_cursor;
+        cursor.row = cursor.row.min(rows - 1);
+        cursor.col = cursor.col.min(cols - 1);
+        self.grid.screen.cursor = cursor;
     }
 
     fn wrap_line(&mut self) {
@@ -479,8 +513,15 @@ impl Terminal {
         let bg = self.grid.screen.cursor.bg;
         let cols = self.cols();
         if let Some(r) = self.grid.screen.rows.get_mut(row) {
-            for c in &mut r.cells[range.start.min(cols)..range.end.min(cols)] {
+            let (start, end) = (range.start.min(cols), range.end.min(cols));
+            r.split_at(start);
+            r.split_at(end);
+            for c in &mut r.cells[start..end] {
                 c.reset(bg);
+            }
+            // With its end gone, the line no longer runs into the next one.
+            if end == cols {
+                r.wrapped = false;
             }
         }
     }
@@ -572,6 +613,7 @@ impl Terminal {
                 let top = if on { self.grid.screen.scroll_top } else { 0 };
                 self.grid.screen.cursor.row = top;
                 self.grid.screen.cursor.col = 0;
+                self.grid.screen.cursor.pending_wrap = false;
                 return;
             }
             (true, 7) => Modes::AUTOWRAP,
@@ -596,7 +638,7 @@ impl Terminal {
                 } else {
                     self.leave_alt_screen();
                     if n == 1049 {
-                        self.grid.screen.cursor = self.grid.screen.saved_cursor;
+                        self.restore_cursor();
                     }
                 }
                 self.damaged = true;
@@ -606,7 +648,7 @@ impl Terminal {
                 if on {
                     self.grid.screen.saved_cursor = self.grid.screen.cursor;
                 } else {
-                    self.grid.screen.cursor = self.grid.screen.saved_cursor;
+                    self.restore_cursor();
                 }
                 return;
             }
@@ -811,23 +853,19 @@ impl Terminal {
     /// Add `c` to the cell most recently written.
     fn attach(&mut self, c: char) {
         let (row, col) = (self.grid.screen.cursor.row, self.grid.screen.cursor.col);
-        let cols = self.cols();
-        let target = if col == 0 { 0 } else { col.min(cols - 1) };
-        // Step back over the spacer half of a wide character.
+        let mut idx = if self.grid.screen.cursor.pending_wrap { col } else { col.saturating_sub(1) };
         let r = &mut self.grid.screen.rows[row];
-        let mut idx = target;
-        if idx > 0 && r.cells[idx].ch == ' ' && r.cells[idx].attrs.contains(Attrs::WIDE_SPACER)
-        {
+        // Step back over the spacer half of a wide character.
+        if idx > 0 && r.cells[idx].attrs.contains(Attrs::WIDE_SPACER) {
             idx -= 1;
-        }
-        if self.grid.screen.cursor.col > 0 && !self.grid.screen.cursor.pending_wrap {
-            idx = idx.saturating_sub(1);
         }
         r.cells[idx].push_mark(c);
     }
 
     fn print_spacing(&mut self, c: char, width: usize) {
         let cols = self.cols();
+        // A one-column window has no room for the second half.
+        let width = width.min(cols);
         if self.grid.screen.cursor.pending_wrap && self.modes.contains(Modes::AUTOWRAP) {
             self.wrap_line();
         }
@@ -843,10 +881,12 @@ impl Terminal {
         if self.modes.contains(Modes::INSERT) {
             let (row, col) = (self.grid.screen.cursor.row, self.grid.screen.cursor.col);
             let r = &mut self.grid.screen.rows[row];
+            r.split_at(col);
             for _ in 0..width {
                 r.cells.insert(col, Cell::default());
             }
-            r.cells.truncate(cols);
+            r.resize(cols);
+            r.wrapped = false;
         }
 
         let cur = self.grid.screen.cursor;
@@ -855,6 +895,15 @@ impl Terminal {
         let link = self.link.clone();
         {
             let r = &mut self.grid.screen.rows[row];
+            // What this lands on may be half of a wider character. This runs
+            // for every character, so the cell itself is asked first.
+            if width == 2 || r.cells[col].attrs.intersects(Attrs::WIDE_LEADING | Attrs::WIDE_SPACER) {
+                r.split_at(col);
+                r.split_at(col + width);
+            }
+            if col + width >= cols {
+                r.wrapped = false;
+            }
             let cell = &mut r.cells[col];
             cell.ch = c;
             cell.fg = cur.fg;
@@ -895,10 +944,12 @@ impl Terminal {
 impl Perform for Terminal {
     fn print(&mut self, c: char) {
         self.damaged = true;
+        let typed = c;
         let c = if self.dec_graphics { dec_graphic(c) } else { c };
         if let Some(alef) = lam_alef(c) {
             self.print('\u{0644}');
             self.attach(alef);
+            self.last_char = Some(typed);
             return;
         }
         let c = unshape_presentation_form(c);
@@ -911,6 +962,7 @@ impl Perform for Terminal {
             self.attach(c);
             return;
         }
+        self.last_char = Some(typed);
         self.print_spacing(c, width);
     }
 
@@ -981,8 +1033,8 @@ impl Perform for Terminal {
         let Some(cmd) = params.first() else { return };
         match *cmd {
             b"0" | b"1" | b"2" => {
-                if let Some(t) = params.get(1) {
-                    self.title = String::from_utf8_lossy(t).into_owned();
+                if params.len() > 1 {
+                    self.title = osc_text(params, 1);
                 }
             }
             b"4" => {
@@ -1047,8 +1099,10 @@ impl Perform for Terminal {
             }
             b"7" => {
                 // OSC 7 ; file://host/path — the shell's working directory.
-                let Some(uri) = params.get(1) else { return };
-                let uri = String::from_utf8_lossy(uri);
+                if params.len() < 2 {
+                    return;
+                }
+                let uri = osc_text(params, 1);
                 let path = uri
                     .strip_prefix("file://")
                     .map(|rest| rest.find('/').map_or("/", |i| &rest[i..]))
@@ -1129,12 +1183,7 @@ impl Perform for Terminal {
             b"99" => self.kitty_notification(params),
             b"8" => {
                 // OSC 8 ; params ; URI  (empty URI closes the link)
-                self.link = match params.get(2) {
-                    Some(uri) if !uri.is_empty() => {
-                        Some(Arc::from(String::from_utf8_lossy(uri)))
-                    }
-                    _ => None,
-                };
+                self.link = Some(osc_text(params, 2)).filter(|uri| !uri.is_empty()).map(Arc::from);
             }
             _ => {}
         }
@@ -1148,20 +1197,15 @@ impl Perform for Terminal {
         // Same, but with the ANSI "omitted means 1" convention.
         let arg1 = |i: usize| -> usize { arg(i).max(1) as usize };
 
+        // With a prefix or a suffix these are other commands: `CSI ? 2;1;0 S`
+        // asks about sixel, and must not scroll the screen.
+        if !intermediates.is_empty() && matches!(action, '@'..='I' | 'L'..='X' | '`'..='b' | 'd'..='g' | 'r' | 's') {
+            return;
+        }
+
         match action {
-            'A' => {
-                let n = arg1(0);
-                let top = self.grid.screen.scroll_top;
-                let cur = self.grid.screen.cursor.row;
-                self.grid.screen.cursor.row = cur.saturating_sub(n).max(top.min(cur));
-                self.grid.screen.cursor.pending_wrap = false;
-            }
-            'B' => {
-                let n = arg1(0);
-                let bot = self.grid.screen.scroll_bot;
-                self.grid.screen.cursor.row = (self.grid.screen.cursor.row + n).min(bot - 1);
-                self.grid.screen.cursor.pending_wrap = false;
-            }
+            'A' => self.move_rows(arg1(0) as isize),
+            'B' => self.move_rows(-(arg1(0) as isize)),
             'C' | 'a' => {
                 let cols = self.cols();
                 self.grid.screen.cursor.col = (self.grid.screen.cursor.col + arg1(0)).min(cols - 1);
@@ -1171,15 +1215,9 @@ impl Perform for Terminal {
                 self.grid.screen.cursor.col = self.grid.screen.cursor.col.saturating_sub(arg1(0));
                 self.grid.screen.cursor.pending_wrap = false;
             }
-            'E' => {
-                let n = arg1(0);
-                let bot = self.grid.screen.scroll_bot;
-                self.grid.screen.cursor.row = (self.grid.screen.cursor.row + n).min(bot - 1);
-                self.grid.screen.cursor.col = 0;
-            }
-            'F' => {
-                let n = arg1(0);
-                self.grid.screen.cursor.row = self.grid.screen.cursor.row.saturating_sub(n);
+            'E' | 'F' => {
+                let n = arg1(0) as isize;
+                self.move_rows(if action == 'F' { n } else { -n });
                 self.grid.screen.cursor.col = 0;
             }
             'G' | '`' => {
@@ -1188,10 +1226,8 @@ impl Perform for Terminal {
                 self.grid.screen.cursor.pending_wrap = false;
             }
             'd' => {
-                let r = arg1(0) - 1;
-                let rows = self.rows();
-                self.grid.screen.cursor.row = r.min(rows - 1);
-                self.grid.screen.cursor.pending_wrap = false;
+                let col = self.grid.screen.cursor.col;
+                self.goto(arg1(0) - 1, col);
             }
             'H' | 'f' => {
                 let (r, c) = (arg1(0) - 1, arg1(1) - 1);
@@ -1200,7 +1236,7 @@ impl Perform for Terminal {
             'J' => {
                 let (row, col) = (self.grid.screen.cursor.row, self.grid.screen.cursor.col);
                 let (rows, cols) = (self.rows(), self.cols());
-                if arg(0) == 2 || arg(0) == 3 || (arg(0) == 0 && (row, col) == (0, 0)) {
+                if arg(0) == 2 || (arg(0) == 0 && (row, col) == (0, 0)) {
                     // The whole screen is erased, pictures included.
                     let (top, alt) = (self.grid.scrolled, self.grid.in_alt());
                     self.images.retain(|p| p.on_alt != alt || p.line < top);
@@ -1218,15 +1254,16 @@ impl Perform for Terminal {
                             self.erase_in_row(r, 0..cols);
                         }
                     }
-                    2 | 3 => {
-                        // ED 3 also clears scrollback.
-                        if arg(0) == 3 {
-                            self.grid.scrollback.clear();
-                            self.grid.view_offset = 0;
-                        }
+                    2 => {
                         for r in 0..rows {
                             self.erase_in_row(r, 0..cols);
                         }
+                    }
+                    // The scrollback only, as xterm does: `clear` asks for
+                    // the screen separately.
+                    3 => {
+                        self.grid.scrollback.clear();
+                        self.grid.view_offset = 0;
                     }
                     _ => {}
                 }
@@ -1265,6 +1302,7 @@ impl Perform for Terminal {
                     }
                 }
                 self.grid.screen.cursor.col = 0;
+                self.grid.screen.cursor.pending_wrap = false;
             }
             'P' => {
                 // DCH
@@ -1273,10 +1311,13 @@ impl Perform for Terminal {
                 let n = arg1(0).min(cols - col);
                 let bg = self.grid.screen.cursor.bg;
                 let r = &mut self.grid.screen.rows[row];
+                r.split_at(col);
+                r.split_at(col + n);
                 r.cells.drain(col..col + n);
                 let mut fill = Cell::default();
                 fill.bg = bg;
                 r.cells.resize(cols, fill);
+                r.wrapped = false;
             }
             '@' => {
                 // ICH
@@ -1287,10 +1328,10 @@ impl Perform for Terminal {
                 let r = &mut self.grid.screen.rows[row];
                 let mut fill = Cell::default();
                 fill.bg = bg;
-                for _ in 0..n {
-                    r.cells.insert(col, fill.clone());
-                }
-                r.cells.truncate(cols);
+                r.split_at(col);
+                drop(r.cells.splice(col..col, std::iter::repeat_n(fill, n)));
+                r.resize(cols);
+                r.wrapped = false;
             }
             'X' => {
                 // ECH
@@ -1309,11 +1350,9 @@ impl Perform for Terminal {
             }
             'b' => {
                 // REP: repeat the last printed character.
-                let (row, col) = (self.grid.screen.cursor.row, self.grid.screen.cursor.col);
-                let prev = col.saturating_sub(1);
-                let ch = self.grid.screen.rows[row].cells[prev].ch;
-                for _ in 0..arg1(0) {
-                    self.print(ch);
+                let Some(c) = self.last_char else { return };
+                for _ in 0..arg1(0).min(self.rows() * self.cols()) {
+                    self.print(c);
                 }
             }
             'g' => {
@@ -1353,13 +1392,18 @@ impl Perform for Terminal {
                 5 => self.replies.extend_from_slice(b"\x1b[0n"),
                 6 => {
                     let (top, _) = self.row_bounds();
-                    let r = self.grid.screen.cursor.row - top + 1;
+                    let r = self.grid.screen.cursor.row.saturating_sub(top) + 1;
                     let c = self.grid.screen.cursor.col + 1;
-                    self.replies.extend_from_slice(format!("\x1b[{r};{c}R").as_bytes());
+                    let q = if private { "?" } else { "" };
+                    self.replies.extend_from_slice(format!("\x1b[{q}{r};{c}R").as_bytes());
                 }
                 _ => {}
             },
-            'c' => self.replies.extend_from_slice(b"\x1b[?6c"), // VT102
+            // What this is: a VT220 with sixel images (4) and colour (22),
+            // which is how programs find out that images work.
+            'c' if intermediates.is_empty() => self.replies.extend_from_slice(b"\x1b[?62;4;22c"),
+            // And its version, asked for with `CSI > c`.
+            'c' if intermediates == b">" => self.replies.extend_from_slice(b"\x1b[>1;10;0c"),
             'q' if intermediates.contains(&b' ') => {
                 // DECSCUSR: 0/1 blinking block, 2 steady block, 3/4 underline,
                 // 5/6 bar. Zero means "whatever the terminal's default is".
@@ -1382,6 +1426,7 @@ impl Perform for Terminal {
                     let (t, _) = self.row_bounds();
                     self.grid.screen.cursor.row = t;
                     self.grid.screen.cursor.col = 0;
+                    self.grid.screen.cursor.pending_wrap = false;
                 }
             }
             's' => self.grid.screen.saved_cursor = self.grid.screen.cursor,
@@ -1418,7 +1463,7 @@ impl Perform for Terminal {
                         *self.kitty_keyboard.last_mut().unwrap() = next;
                     }
                 }
-                _ => self.grid.screen.cursor = self.grid.screen.saved_cursor,
+                _ => self.restore_cursor(),
             },
             _ => {}
         }
@@ -1434,7 +1479,7 @@ impl Perform for Terminal {
             }
             (None, b'M') => self.reverse_index(),
             (None, b'7') => self.grid.screen.saved_cursor = self.grid.screen.cursor,
-            (None, b'8') => self.grid.screen.cursor = self.grid.screen.saved_cursor,
+            (None, b'8') => self.restore_cursor(),
             (None, b'H') => {
                 let col = self.grid.screen.cursor.col;
                 if let Some(t) = self.tab_stops.get_mut(col) {
@@ -1497,6 +1542,12 @@ fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// The text of an OSC from parameter `from` on. The parser splits at every
+/// `;`, including those in the text.
+fn osc_text(params: &[&[u8]], from: usize) -> String {
+    String::from_utf8_lossy(&params.get(from..).unwrap_or_default().join(&b';')).into_owned()
+}
+
 /// `%xx` escapes to bytes, as in a file:// URI.
 pub(crate) fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
@@ -1546,13 +1597,11 @@ pub struct Vt {
     in_apc: bool,
     /// Trailing ESC held back in case it begins an APC introducer.
     held_esc: bool,
-    /// The ESC ending an APC has been read, but not yet its backslash.
-    skip_backslash: bool,
 }
 
 impl Vt {
     pub fn new() -> Self {
-        Vt { parser: vte::Parser::new(), apc: Vec::new(), in_apc: false, held_esc: false, skip_backslash: false }
+        Vt { parser: vte::Parser::new(), apc: Vec::new(), in_apc: false, held_esc: false }
     }
 
     pub fn feed(&mut self, term: &mut Terminal, bytes: &[u8]) {
@@ -1577,20 +1626,15 @@ impl Vt {
         }
 
         while !rest.is_empty() {
-            if std::mem::take(&mut self.skip_backslash) && rest[0] == b'\\' {
-                rest = &rest[1..];
-                continue;
-            }
             if self.in_apc {
                 // Collect until ESC \ (or a bare BEL, which some emitters use).
                 match rest.iter().position(|&b| b == 0x1b || b == 0x07) {
                     Some(i) => {
                         self.push_apc(&rest[..i]);
-                        // The backslash after ESC may only come with the next
-                        // chunk. The image need not wait for it, but it must
-                        // not be printed when it does.
-                        self.skip_backslash = rest[i] == 0x1b;
-                        rest = &rest[i + 1..];
+                        // The ESC is left for the parser below. Its backslash
+                        // does nothing there, now or in the next chunk, and if
+                        // the command was cut short it starts something else.
+                        rest = &rest[if rest[i] == 0x1b { i } else { i + 1 }..];
                         self.finish_apc(term);
                     }
                     None => {
