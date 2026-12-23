@@ -21,6 +21,21 @@ pub struct Placed {
     pub on_alt: bool,
     /// The image and placement ids a program gave it, kitty protocol only.
     pub ids: Option<(u32, u32)>,
+    /// Hides whatever is behind it.
+    opaque: bool,
+}
+
+impl Placed {
+    /// Nothing of `other` can be seen while this is drawn over it.
+    pub fn covers(&self, other: &Placed) -> bool {
+        self.opaque && self.on_alt == other.on_alt && (self.line, self.col) == (other.line, other.col)
+            && other.image.width <= self.image.width && other.image.height <= self.image.height
+    }
+
+    /// Rows it reaches down, for cells `cell_h` pixels tall.
+    fn rows(&self, cell_h: f32) -> u64 {
+        ((self.image.height as f32 / cell_h).ceil() as u64).max(1)
+    }
 }
 
 /// Pixels kept for the pictures of one session. Past this the oldest go, so a
@@ -243,21 +258,21 @@ impl Terminal {
     /// Place a decoded image at the cursor and, normally, advance past it.
     fn place_image(&mut self, image: Arc<crate::sixel::Image>, ids: Option<(u32, u32)>, moves_cursor: bool) {
         let (cell_w, cell_h) = self.cell_px;
-        let rows_tall = ((image.height as f32 / cell_h).ceil() as usize).max(1);
         let col = self.grid.screen.cursor.col;
         let line = self.grid.scrolled + self.grid.screen.cursor.row as u64;
         let on_alt = self.grid.in_alt();
 
-        // A picture drawn over an earlier one hides it for good, as each frame
-        // of a video or a refreshed plot does. A placement shown again moves.
-        let opaque = image.is_opaque();
+        let new = Placed { line, col, cell_w, opaque: image.is_opaque(), image, on_alt, ids };
+        let rows_tall = new.rows(cell_h);
+        // A picture drawn over an earlier one replaces it, as each frame of a
+        // video or a refreshed plot does, unless it can be taken away again by
+        // an id of its own. A placement shown again moves.
         self.images.retain(|p| {
-            let covered = opaque && p.on_alt == on_alt && (p.line, p.col) == (line, col)
-                && p.image.width <= image.width && p.image.height <= image.height;
+            let replaced = (ids.is_none() || p.ids == ids) && new.covers(p);
             let moved = ids.is_some_and(|(_, placement)| placement != 0) && p.ids == ids;
-            !covered && !moved
+            !replaced && !moved
         });
-        self.images.push(Placed { line, col, cell_w, image, on_alt, ids });
+        self.images.push(new);
         let mut bytes: usize = self.images.iter().map(|p| p.image.rgba.len()).sum();
         while self.images.len() > MAX_IMAGES || (bytes > MAX_IMAGE_BYTES && self.images.len() > 1) {
             bytes -= self.images.remove(0).image.rgba.len();
@@ -286,7 +301,7 @@ impl Terminal {
         }
         let oldest = self.grid.scrolled.saturating_sub(self.grid.scrollback.len() as u64);
         let cell_h = self.cell_px.1;
-        self.images.retain(|p| p.line + (p.image.height as f32 / cell_h).ceil() as u64 > oldest);
+        self.images.retain(|p| p.line + p.rows(cell_h) > oldest);
     }
 
     /// Prompt lines still within reach of the scrollback, oldest first.
@@ -1237,9 +1252,10 @@ impl Perform for Terminal {
                 let (row, col) = (self.grid.screen.cursor.row, self.grid.screen.cursor.col);
                 let (rows, cols) = (self.rows(), self.cols());
                 if arg(0) == 2 || (arg(0) == 0 && (row, col) == (0, 0)) {
-                    // The whole screen is erased, pictures included.
-                    let (top, alt) = (self.grid.scrolled, self.grid.in_alt());
-                    self.images.retain(|p| p.on_alt != alt || p.line < top);
+                    // The whole screen is erased, and every picture with any
+                    // part of it on the screen.
+                    let (top, alt, cell_h) = (self.grid.scrolled, self.grid.in_alt(), self.cell_px.1);
+                    self.images.retain(|p| p.on_alt != alt || p.line + p.rows(cell_h) <= top);
                 }
                 match arg(0) {
                     0 => {
@@ -1264,6 +1280,7 @@ impl Perform for Terminal {
                     3 => {
                         self.grid.scrollback.clear();
                         self.grid.view_offset = 0;
+                        self.prune_images();
                     }
                     _ => {}
                 }

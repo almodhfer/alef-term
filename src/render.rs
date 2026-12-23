@@ -659,17 +659,19 @@ impl Renderer {
         }
 
         // --- images, drawn under the cursor but over the text background ---
-        for placed in term.images.iter().filter(|p| p.on_alt == term.grid.in_alt()) {
+        for (i, placed) in term.images.iter().enumerate().filter(|(_, p)| p.on_alt == term.grid.in_alt()) {
             // The image is pinned to an absolute line; work out where that
             // lands in the viewport, if anywhere.
             let top_line = term.grid.scrolled.saturating_sub(term.grid.view_offset as u64);
-            let Some(rel) = placed.line.checked_sub(top_line) else { continue };
-            if rel >= rows as u64 + 64 {
-                continue;
-            }
+            // Negative once its first rows have scrolled off the top.
+            let rel = placed.line as i64 - top_line as i64;
             let y = grid_top + (rel as f32 + frac) * cell_h;
             let x = self.pad_x + placed.col as f32 * cell_w;
-            if y > canvas.height() as f32 {
+            if y > canvas.height() as f32 || y + placed.image.height as f32 <= 0.0 {
+                continue;
+            }
+            // Kept in case the one over it is deleted; not worth drawing.
+            if term.images[i + 1..].iter().any(|over| over.covers(placed)) {
                 continue;
             }
             canvas.image(&placed.image, x.round() as i32, y.round() as i32);

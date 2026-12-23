@@ -77,6 +77,8 @@ const KIND_STRAIGHT: u32 = 3;
 
 /// Glyph atlas pages are this many pixels square.
 const PAGE: u32 = 2048;
+/// Images are uploaded in bands of this many rows.
+const IMAGE_BAND: u32 = 2048;
 /// Images not drawn for this many frames are dropped from the GPU.
 const IMAGE_TTL: u64 = 120;
 /// Glyphs still on the CPU side outlive the atlas, so the atlas can simply be
@@ -133,7 +135,8 @@ struct Page {
 enum TexKey {
     Blank,
     Page(usize),
-    Image(u64),
+    /// An image by its id, and which band of it.
+    Image((u64, u32)),
 }
 
 /// Where a glyph lives in the atlas.
@@ -165,7 +168,7 @@ pub struct Gpu {
     pages: Vec<Page>,
     /// Atlas location by glyph id; ids are dense, so a table beats a map.
     glyphs: Vec<Option<Loc>>,
-    images: HashMap<u64, (Tex, u64)>,
+    images: HashMap<(u64, u32), (Tex, u64)>,
     /// This frame's instances, already serialised for the vertex buffer.
     staging: Vec<u8>,
     count: u32,
@@ -200,6 +203,11 @@ impl Gpu {
         .context("no graphics adapter")?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("alef-term"),
+            // A window across several screens can be wider than the default.
+            required_limits: wgpu::Limits {
+                max_texture_dimension_2d: adapter.limits().max_texture_dimension_2d,
+                ..Default::default()
+            },
             ..Default::default()
         }))
         .context("request device")?;
@@ -240,6 +248,11 @@ impl Gpu {
         .context("no graphics adapter")?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("alef-term"),
+            // A window across several screens can be wider than the default.
+            required_limits: wgpu::Limits {
+                max_texture_dimension_2d: adapter.limits().max_texture_dimension_2d,
+                ..Default::default()
+            },
             ..Default::default()
         }))
         .context("request device")?;
@@ -424,16 +437,17 @@ impl Gpu {
     }
 
     /// Upload what was recorded and put it on screen.
-    pub fn flush(&mut self, window: &Window) -> anyhow::Result<()> {
+    pub fn flush(&mut self, window: &Window) -> anyhow::Result<bool> {
         let Output::Window { surface, config } = &self.output else {
             return Err(anyhow!("headless"));
         };
         let frame = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return Ok(()),
+            wgpu::CurrentSurfaceTexture::Occluded => return Ok(true),
+            wgpu::CurrentSurfaceTexture::Timeout => return Ok(false),
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 surface.configure(&self.device, config);
-                return Ok(());
+                return Ok(false);
             }
             wgpu::CurrentSurfaceTexture::Validation => return Err(anyhow!("surface validation error")),
         };
@@ -441,7 +455,7 @@ impl Gpu {
         self.encode(&view);
         window.pre_present_notify();
         self.queue.present(frame);
-        Ok(())
+        Ok(true)
     }
 
     /// Render what was recorded and wait for the GPU to finish, without
@@ -590,7 +604,7 @@ impl Gpu {
         if w > PAGE || h > PAGE {
             // Larger than a page: give it a texture of its own, keyed like an
             // image so it is dropped when it falls out of use.
-            let id = self.next_big;
+            let id = (self.next_big, 0);
             self.next_big -= 1;
             let tex = self.upload(format, w, h, data);
             self.images.insert(id, (tex, self.frame));
@@ -761,18 +775,37 @@ impl Target for Gpu {
         if img.width == 0 || img.height == 0 || ox >= self.width as i32 || oy >= self.height as i32 {
             return;
         }
-        let frame = self.frame;
-        if let Some((_, used)) = self.images.get_mut(&img.id) {
-            *used = frame;
-        } else {
-            let tex = self.upload(wgpu::TextureFormat::Rgba8Unorm, img.width, img.height, &img.rgba);
-            self.images.insert(img.id, (tex, frame));
+        // Drawn in bands, and no wider than a texture may be: a program can
+        // send a picture larger than the graphics card takes in one piece.
+        let width = img.width.min(self.device.limits().max_texture_dimension_2d);
+        for (band, top) in (0..img.height).step_by(IMAGE_BAND as usize).enumerate() {
+            let height = IMAGE_BAND.min(img.height - top);
+            let y = oy as i64 + top as i64;
+            if y >= self.height as i64 || y + height as i64 <= 0 {
+                continue;
+            }
+            let key = (img.id, band as u32);
+            let frame = self.frame;
+            if let Some((_, used)) = self.images.get_mut(&key) {
+                *used = frame;
+            } else {
+                let stride = img.width as usize * 4;
+                let rows = &img.rgba[top as usize * stride..(top + height) as usize * stride];
+                let format = wgpu::TextureFormat::Rgba8Unorm;
+                let tex = if width == img.width {
+                    self.upload(format, width, height, rows)
+                } else {
+                    let cut: Vec<u8> = rows.chunks_exact(stride).flat_map(|r| &r[..width as usize * 4]).copied().collect();
+                    self.upload(format, width, height, &cut)
+                };
+                self.images.insert(key, (tex, frame));
+            }
+            self.push(Some(TexKey::Image(key)), Instance {
+                rect: [ox as i16, y as i16, width.min(i16::MAX as u32) as i16, height as i16],
+                uv: [0.0, 0.0, 1.0, 1.0],
+                color: [255; 4],
+                kind: KIND_STRAIGHT,
+            });
         }
-        self.push(Some(TexKey::Image(img.id)), Instance {
-            rect: [ox.max(i16::MIN as i32) as i16, oy.max(i16::MIN as i32) as i16, img.width.min(i16::MAX as u32) as i16, img.height.min(i16::MAX as u32) as i16],
-            uv: [0.0, 0.0, 1.0, 1.0],
-            color: [255; 4],
-            kind: KIND_STRAIGHT,
-        });
     }
 }

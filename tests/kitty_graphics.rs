@@ -254,3 +254,62 @@ fn the_end_of_an_image_split_across_reads_prints_nothing() {
     let line: String = t.grid.screen.rows[0].cells.iter().map(|c| c.ch).collect();
     assert_eq!(line.trim_end(), "ok");
 }
+
+#[test]
+fn clearing_the_screen_takes_a_picture_that_has_partly_scrolled_off() {
+    for clear in ["\x1b[H\x1b[2J", "\x1b[H\x1b[J", "\x1b[H\x1b[2J\x1b[3J"] {
+        let (mut t, mut vt) = term();
+        // Six rows tall, its first two pushed into the history.
+        send(&mut t, &mut vt, "a=T,f=24,s=1,v=96", &[200; 288]);
+        vt.feed(&mut t, "\r\n".repeat(5).as_bytes());
+        assert_eq!((t.images.len(), t.grid.scrolled), (1, 2));
+        vt.feed(&mut t, clear.as_bytes());
+        assert!(t.images.is_empty(), "{clear:?}");
+    }
+    // One wholly in the history stays there, until that is cleared too.
+    let (mut t, mut vt) = term();
+    send(&mut t, &mut vt, "a=T,f=24,s=1,v=16", &[200; 48]);
+    vt.feed(&mut t, "\r\n".repeat(12).as_bytes());
+    vt.feed(&mut t, b"\x1b[H\x1b[2J");
+    assert_eq!(t.images.len(), 1);
+    vt.feed(&mut t, b"\x1b[3J");
+    assert!(t.images.is_empty());
+}
+
+#[test]
+fn a_transfer_cut_short_does_not_swallow_the_next_command() {
+    let px = [200u8; 12];
+    // Interrupted after its first chunk; then a program clears the pictures.
+    let (mut t, mut vt) = term();
+    send(&mut t, &mut vt, "a=T,f=24,s=2,v=2,i=1", &px);
+    assert_eq!(send(&mut t, &mut vt, "a=T,f=24,s=2,v=2,i=5,m=1", &px[..6]), "");
+    assert_eq!(send(&mut t, &mut vt, "a=d", &[]), "", "no answer about the abandoned picture");
+    assert!(t.images.is_empty());
+    // Or shows one of its own.
+    send(&mut t, &mut vt, "a=T,f=24,s=2,v=2,i=5,m=1", &px[..6]);
+    assert_eq!(send(&mut t, &mut vt, "a=T,f=24,s=2,v=2,i=6", &px), "\x1b_Gi=6;OK\x1b\\");
+    assert_eq!(t.images.len(), 1);
+    // Chunks that repeat the keys of the first are still one picture.
+    send(&mut t, &mut vt, "a=T,f=24,s=2,v=2,i=7,m=1", &px[..6]);
+    assert_eq!(send(&mut t, &mut vt, "a=T,f=24,s=2,v=2,i=7,m=0", &px[6..]), "\x1b_Gi=7;OK\x1b\\");
+}
+
+#[test]
+fn deleting_a_picture_brings_back_the_one_under_it() {
+    let show = |ids: &[&str]| {
+        let (mut t, mut vt) = term();
+        for id in ids {
+            send(&mut t, &mut vt, &format!("a=T,f=24,s=2,v=2,C=1{id}"), &[200; 12]);
+        }
+        (t, vt)
+    };
+    let (mut t, mut vt) = show(&[",i=1", ",i=2"]);
+    send(&mut t, &mut vt, "a=d,d=i,i=2", &[]);
+    assert_eq!(t.images.iter().map(|p| p.ids).collect::<Vec<_>>(), [Some((1, 0))]);
+    let (mut t, mut vt) = show(&["", ",i=2"]);
+    send(&mut t, &mut vt, "a=d,d=i,i=2", &[]);
+    assert_eq!(t.images.len(), 1, "an unnamed one as well");
+    // Frames of a video still replace each other.
+    assert_eq!(show(&["", "", ""]).0.images.len(), 1);
+    assert_eq!(show(&[",i=3", ",i=3", ",i=3"]).0.images.len(), 1);
+}

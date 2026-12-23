@@ -170,7 +170,11 @@ pub fn decode(data: &[u8]) -> Option<Image> {
             if need_w as usize * need_h as usize > MAX_PIXELS {
                 return None;
             }
-            if need_w > stride || need_h > height {
+            if need_w <= stride {
+                // Only taller, as with every new band: add rows at the end.
+                pixels.resize(stride as usize * need_h as usize, [0; 4]);
+                height = need_h;
+            } else {
                 let new_stride = need_w.max(stride).max(1);
                 let new_height = need_h.max(height);
                 let mut next = vec![[0u8, 0, 0, 0]; new_stride as usize * new_height as usize];

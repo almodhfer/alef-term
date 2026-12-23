@@ -100,3 +100,12 @@ fn a_small_picture_round_trips() {
     assert_eq!(px(&img, 0, 6)[3], 0);
     assert_eq!(px(&img, 1, 6)[3], 255);
 }
+
+#[test]
+fn a_picture_that_declares_no_size_comes_out_the_same() {
+    let bands = b"#1;2;100;0;0!7~-!3~$#2;2;0;100;0?@-!9A".to_vec();
+    let declared = [&b"\"1;1;9;18"[..], &bands].concat();
+    let (a, b) = (decode(&bands).unwrap(), decode(&declared).unwrap());
+    assert_eq!((a.width, a.height), (9, 18));
+    assert_eq!((a.width, a.height, a.rgba), (b.width, b.height, b.rgba));
+}

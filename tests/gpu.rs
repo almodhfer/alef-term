@@ -23,12 +23,17 @@ const SCRIPT: &str = concat!(
     "\x1b[1;32m$\x1b[0m ",
 );
 
+/// Held while a test uses the GPU: the system's Vulkan loader crashes when two
+/// threads start a driver at once, which only tests do.
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn draw<T: Target>(target: &mut T, term: &Terminal, fonts: &mut Fonts, renderer: &mut Renderer, opts: &DrawOpts) {
     renderer.draw(target, term, fonts, opts);
 }
 
 #[test]
 fn gpu_frame_matches_the_software_canvas() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     for family in [None, Some("Noto Naskh Arabic"), Some("Amiri"), Some("Scheherazade New")] {
         check_gpu_frame(family);
     }
@@ -98,5 +103,43 @@ fn check_gpu_frame(family: Option<&str>) {
                 assert!(off.is_empty(), "frame {n}: {} pixels differ by more than 2:\n{}", off.len(), off.join("\n"));
             }
         }
+    }
+}
+
+#[test]
+fn a_picture_scrolls_off_the_top_a_row_at_a_time_and_any_size_is_drawn() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut fonts = Fonts::new(14.0, None).unwrap();
+    let (rows, cols) = (10usize, 20usize);
+    let (w, h) = ((cols as f32 * fonts.cell_w) as usize + 20, (rows as f32 * fonts.cell_h) as usize + 20);
+    let mut gpu = Gpu::headless(w as u32, h as u32).ok();
+    // 120 pixels tall; wider than a texture may be; and taller than one.
+    for (width, bands) in [(60, 20), (9000, 20), (60, 1600)] {
+        let mut term = Terminal::new(rows, cols, 1000);
+        term.set_cell_px(fonts.cell_w, fonts.cell_h);
+        let mut vt = Vt::new();
+        vt.feed(&mut term, b"\x1bPq#1;2;100;0;0#1");
+        vt.feed(&mut term, format!("!{width}~-").repeat(bands).as_bytes());
+        vt.feed(&mut term, b"\x1b\\\r\n");
+        let mut last = usize::MAX;
+        for _ in 0..rows {
+            let mut cpu = vec![0u32; w * h];
+            let opts = DrawOpts::default();
+            draw(&mut Canvas { buf: &mut cpu, width: w, height: h }, &term, &mut fonts, &mut Renderer::new(), &opts);
+            let red = |px: &[u32]| px.iter().filter(|p| **p & 0xffffff == 0xff0000).count();
+            let now = red(&cpu);
+            assert!(now <= last, "{width}x{bands}: more of it shows after scrolling");
+            assert!(last == usize::MAX || now + 2 * (w * fonts.cell_h as usize) >= last, "{width}x{bands}: gone at once");
+            last = now;
+            if let Some(gpu) = &mut gpu {
+                // Another renderer numbers its glyphs from the start again.
+                gpu.clear_glyphs();
+                gpu.begin();
+                draw(gpu, &term, &mut fonts, &mut Renderer::new(), &opts);
+                assert_eq!(red(&gpu.read_back().unwrap()), now, "{width}x{bands}");
+            }
+            vt.feed(&mut term, b"\r\n");
+        }
+        assert_eq!(last, 0, "{width}x{bands}: all of it has scrolled away");
     }
 }

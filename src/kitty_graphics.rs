@@ -95,7 +95,17 @@ impl Decoder {
         let (control, payload) = body.split_once(';').unwrap_or((body, ""));
         let keys = parse_keys(control);
 
-        if !self.receiving && keys.get("a").is_some_and(|a| a == "d") {
+        // A program stopped halfway through a picture never sends the rest. A
+        // command that is not more of the same picture ends the wait for it:
+        // a delete, or an action with keys the first chunk did not have.
+        let deletes = keys.get("a").is_some_and(|a| a == "d");
+        let differs = || keys.iter().any(|(k, v)| k != "m" && k != "q" && self.pending_keys.get(k) != Some(v));
+        if self.receiving && (deletes || keys.contains_key("a") && differs()) {
+            self.receiving = false;
+            self.pending = Vec::new();
+        }
+
+        if deletes {
             return (self.delete(&keys), String::new());
         }
 

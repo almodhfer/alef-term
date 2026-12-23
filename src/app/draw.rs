@@ -101,6 +101,7 @@ impl Pane {
             tabs: self.tabs.as_ref().map(|(titles, active)| TabBar { titles, active: *active }),
         };
         let t2;
+        let mut shown = true;
         match output {
             Output::Gpu(gpu) => {
                 gpu.resize(size.width, size.height);
@@ -111,8 +112,9 @@ impl Pane {
                 gpu.begin();
                 self.renderer.draw(gpu, &self.term, &mut self.fonts, &opts);
                 t2 = std::time::Instant::now();
-                if let Err(e) = gpu.flush(win) {
-                    log::warn!("present failed: {e:#}");
+                match gpu.flush(win) {
+                    Ok(done) => shown = done,
+                    Err(e) => log::warn!("present failed: {e:#}"),
                 }
             }
             Output::Software(surface) => {
@@ -139,14 +141,15 @@ impl Pane {
         }
         let t3 = std::time::Instant::now();
         self.frames.presented(t3);
-        self.needs_redraw = false;
+        // A frame the window was not ready for is owed again.
+        self.needs_redraw = !shown;
         if let Some(p) = &mut self.profile {
             p.record([t1 - t0, t2 - t1, t3 - t2]);
         }
 
-        let title = if self.term.title == "alef-term" { &self.session_title } else { &self.term.title };
-        if win.title() != *title {
-            win.set_title(title);
+        let title = self.tab_title();
+        if win.title() != title {
+            win.set_title(&title);
         }
     }
 }
