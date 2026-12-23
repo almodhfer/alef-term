@@ -1,7 +1,7 @@
 //! Turning the terminal into pixels: layout lookup, then a stream of
 //! rectangles, glyphs and images sent to a [`Target`].
 
-use crate::color::{Palette, Rgb, Theme};
+use crate::color::{Color, Palette, Rgb, Theme};
 use crate::font::{Fonts, RasterGlyph};
 use crate::grid::Attrs;
 use crate::layout::{Layouter, RowLayout};
@@ -530,9 +530,15 @@ impl Renderer {
                 let cell = row.cells.get(cell_idx).unwrap_or(&blank);
                 let mut fg = palette.resolve(cell.fg, true);
                 let mut bg = palette.resolve(cell.bg, false);
+                let (mut ink, mut surface) = (cell.fg, cell.bg);
                 if cell.attrs.contains(Attrs::INVERSE) ^ reverse {
                     std::mem::swap(&mut fg, &mut bg);
+                    std::mem::swap(&mut ink, &mut surface);
                 }
+                // Hidden on purpose, by naming the background's exact colour or
+                // using one colour for both. Two different palette entries that
+                // look the same are only how this theme happens to be.
+                let concealed = fg == bg && (matches!(ink, Color::Rgb(_)) || ink == surface);
                 if cell.attrs.contains(Attrs::DIM) {
                     fg = fg.dimmed(bg);
                 }
@@ -546,6 +552,7 @@ impl Renderer {
                     bg = highlight;
                     fg = palette.highlight_fg(fg, bg);
                 } else if self.minimum_contrast > 1.0
+                    && !concealed
                     && !cell.attrs.contains(Attrs::HIDDEN)
                     && !matches!(cell.ch, '\u{2580}'..='\u{259f}' | '\u{e0b0}'..='\u{e0d7}') {
                     // Faint remains less prominent. Preserve block graphics and

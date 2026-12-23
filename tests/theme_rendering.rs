@@ -297,6 +297,41 @@ fn contrast_respects_cell_backgrounds_dim_and_concealment() {
 }
 
 #[test]
+fn a_palette_that_repeats_a_colour_hides_no_text() {
+    // Solarized Light's bright black is its text colour, and Gruvbox's black
+    // its background. A bar or a word in those colours must still be readable.
+    let mut rig = Rig::new("");
+    rig.renderer.minimum_contrast = 4.5;
+    for theme in THEMES {
+        for i in 0..16 {
+            for (sgr, on_colour) in [(format!("48;5;{i}"), true), (format!("38;5;{i}"), false), (format!("7;38;5;{i}"), true)] {
+                rig.term = Terminal::new(1, 12, 10);
+                rig.term.set_palette(Palette::from_theme(theme));
+                Vt::new().feed(&mut rig.term, format!("\x1b[{sgr}mA").as_bytes());
+                let palette = &rig.term.palette;
+                let bg = if on_colour { palette.colors[i] } else { palette.bg };
+                let ink = rig.draw(opts()).glyphs[0];
+                assert!(contrast(ink, bg) >= 4.5, "{} with SGR {sgr}: {ink:?} on {bg:?}", theme.name);
+            }
+        }
+    }
+}
+
+#[test]
+fn text_a_program_hides_on_purpose_stays_hidden() {
+    let mut rig = Rig::new("");
+    rig.renderer.minimum_contrast = 4.5;
+    let Rgb(r, g, b) = rig.term.palette.bg;
+    // The background named exactly, as Neovim themes hide the lines past the
+    // end of a file, and one palette colour used for both.
+    for (sgr, hidden) in [(format!("38;2;{r};{g};{b}"), rig.term.palette.bg), ("34;44".into(), rig.term.palette.colors[4])] {
+        rig.term = Terminal::new(1, 12, 10);
+        Vt::new().feed(&mut rig.term, format!("\x1b[{sgr}mA").as_bytes());
+        assert_eq!(rig.draw(opts()).glyphs, [hidden], "SGR {sgr}");
+    }
+}
+
+#[test]
 fn contrast_preserves_block_art_and_powerline_surfaces() {
     let mut rig = Rig::new("\x1b[38;2;180;190;254m█░\u{e0b0}");
     rig.term.set_palette(Palette::light());

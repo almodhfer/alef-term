@@ -397,6 +397,7 @@ Text has a configurable contrast floor (`minimum_contrast = 4.5`). Pale RGB
 and 256-colour text from applications started in dark mode remains readable
 when switching to light. Only unreadable foreground ink is adjusted, retaining
 its colour; backgrounds, images, block art and Powerline surfaces stay exact.
+Text a program hides by drawing it in its background's colour stays hidden.
 Dim text uses a lower floor so it remains secondary. Set `minimum_contrast = 1`
 to preserve application colours exactly, and press Cmd Shift R to apply it.
 

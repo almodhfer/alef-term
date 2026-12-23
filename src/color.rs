@@ -31,9 +31,8 @@ impl Rgb {
     }
 
     /// Move only unreadable ink toward black or white, keeping its colour.
-    /// Equal foreground/background is intentional concealment or artwork.
     pub fn ensure_contrast(self, bg: Rgb, minimum: f32) -> Self {
-        if minimum <= 1.0 || !minimum.is_finite() || self == bg || self.contrast(bg) >= minimum {
+        if minimum <= 1.0 || !minimum.is_finite() || self.contrast(bg) >= minimum {
             return self;
         }
         let black = Rgb(0, 0, 0);
