@@ -404,6 +404,14 @@ fn best_face<'a>(db: &'a fontdb::Database, family: &str, style: Style) -> Option
 /// Tallest row the automatic Arabic size may ask for, in Latin lines.
 const ROW_LIMIT: f32 = 1.25;
 
+/// Automatic size of the book faces, which [`ROW_LIMIT`] does not suit. Their
+/// letters are narrow for their height: held to that row they fill barely half
+/// of their columns, and look small beside the Latin text with wide blanks
+/// around it. They get taller rows instead.
+fn book_face_scale(family: &str) -> Option<f32> {
+    [ArabicFont::Amiri, ArabicFont::Scheherazade].iter().any(|f| f.family() == family).then_some(1.35)
+}
+
 const SLOTS: usize = 5;
 
 impl Style {
@@ -599,6 +607,9 @@ impl Fonts {
     /// the isolated forms — averaging isolated advances underestimates how much
     /// room a real word leaves and lands the scale far too low.
     fn derive_arabic_scale(&self) -> f32 {
+        if let Some(scale) = book_face_scale(&self.arabic_family) {
+            return scale;
+        }
         // Ordinary words, chosen to mix joining and non-joining letters.
         const SAMPLES: &[&str] =
             &["مرحبا", "بالعالم", "الطرفية", "العربية", "الملف", "إصلاح", "المستخدم", "كتابة"];

@@ -6,7 +6,7 @@
 # Scheherazade New and Geeza Pro, and saves the choice here.
 # arabic_font = "Geeza Pro"
 font_size = 15
-# arabic_scale = 1.1        # default: derived from the font metrics
+# arabic_scale = 1.1        # default: derived from the font metrics; 1.35 for Amiri and Scheherazade New
 line_height = 1.0          # 1.0..2.0; extra leading, without stretching glyphs
 padding_x = 12             # logical pixels; follows Retina/display scaling
 padding_y = 10

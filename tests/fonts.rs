@@ -224,10 +224,26 @@ fn noto_variable_bold_has_the_correct_shaping_and_raster_weight() {
 
 #[test]
 fn rows_are_sized_for_text_not_for_stacked_marks() {
-    for family in ["Geeza Pro", "Noto Naskh Arabic", "Amiri"] {
+    for family in ["Geeza Pro", "Noto Naskh Arabic"] {
         let fonts = Fonts::with_families(16.0, None, None, Some(family)).unwrap();
         if fonts.arabic_family != family { continue; }
         assert!(fonts.cell_h <= 16.0 * 1.7, "{family}: rows are {} px tall at 16 px", fonts.cell_h);
+    }
+}
+
+#[test]
+fn book_faces_are_drawn_larger_in_taller_rows() {
+    for family in ["Amiri", "Scheherazade New"] {
+        let mut fonts = Fonts::with_families(16.0, None, None, Some(family)).unwrap();
+        if fonts.arabic_family != family { continue; }
+        assert_eq!(fonts.arabic_scale, 1.35, "{family}");
+        assert!(fonts.cell_h <= 16.0 * 2.5, "{family}: rows are {} px tall at 16 px", fonts.cell_h);
+        fonts.set_size(24.0);
+        assert_eq!(fonts.arabic_scale, 1.35, "{family} after zooming");
+        // A size the user chose still wins.
+        let chosen = Fonts::with_families(16.0, Some(1.0), None, Some(family)).unwrap();
+        assert_eq!(chosen.arabic_scale, 1.0, "{family}");
+        assert!(chosen.cell_h < Fonts::with_families(16.0, None, None, Some(family)).unwrap().cell_h);
     }
 }
 

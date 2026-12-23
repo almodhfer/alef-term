@@ -100,7 +100,10 @@ thin and detached from its columns. The scale is derived at startup by shaping
 sample words and comparing their width to the columns they would occupy, then
 backing off slightly — overshooting is worse than undershooting, because a word
 wider than its columns spills into its neighbour and swallows the space between
-words. Override with `--arabic-scale` if you prefer.
+words. The size is also held back where it would make rows much taller than the
+Latin text needs. Amiri and Scheherazade New are the exception: their letters are
+narrow for their height, so they are drawn at 1.35 in taller rows rather than
+small with wide blanks around them. Override with `--arabic-scale` if you prefer.
 
 Box-drawing characters are drawn procedurally rather than from the font, because
 the line box is taller than the monospace face's natural line — it has to be, to
@@ -311,8 +314,9 @@ Press `Cmd Shift F` to choose an Arabic font, or open `Cmd Shift P` and type
 
 Enter applies the choice to every open terminal and saves `arabic_font` in the
 configuration. The Latin font and column width stay unchanged; row height adapts
-to each Arabic face, including stacked marks in bold. Taller calligraphic fonts
-show fewer rows in the same window. Noto Naskh's variable weight is applied to
+to each Arabic face. Amiri and Scheherazade New need rows about half as tall
+again as Noto Naskh, so they show fewer in the same window; a lower
+`arabic_scale` brings rows closer together with smaller letters. Noto Naskh's variable weight is applied to
 both shaping and drawing, so bold Arabic is actually bold. Fonts are loaded from
 the system, not bundled: an unavailable choice reports that it is missing and
 keeps the current font. Repeated switching reuses font data already in memory.
