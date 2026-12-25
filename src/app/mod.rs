@@ -341,6 +341,8 @@ impl App {
         let output = self.panes[from].output.take();
         let (focused, modifiers, occluded) = (self.panes[from].focused, self.panes[from].modifiers, self.panes[from].occluded);
         let scale = self.panes[from].scale;
+        // A button still held is released over the other tab.
+        self.panes[from].end_drag();
         if focused {
             self.panes[from].set_focus(false);
         }

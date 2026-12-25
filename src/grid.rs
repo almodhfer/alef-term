@@ -360,6 +360,14 @@ impl Grid {
         }
     }
 
+    /// Whether line `abs` was broken by the margin and carries on in the next.
+    /// The history belongs to the first screen, so its last line never runs
+    /// into the alternate one.
+    pub fn runs_on(&self, abs: isize) -> bool {
+        self.line(abs).is_some_and(|r| r.wrapped)
+            && !(self.in_alt() && abs + 1 == self.scrollback.len() as isize)
+    }
+
     /// The row displayed at viewport line `i`, honouring scrollback offset.
     pub fn viewport_row(&self, i: usize) -> &Row {
         self.line(self.viewport_top() + i as isize).unwrap_or(&self.screen.rows[0])

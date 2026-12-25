@@ -313,3 +313,80 @@ fn deleting_a_picture_brings_back_the_one_under_it() {
     assert_eq!(show(&["", "", ""]).0.images.len(), 1);
     assert_eq!(show(&[",i=3", ",i=3", ",i=3"]).0.images.len(), 1);
 }
+
+#[test]
+fn a_command_run_again_after_an_interruption_starts_over() {
+    let (a, b) = ([10u8; 12], [90u8; 12]);
+    let keys = "a=T,f=24,s=2,v=2,i=5";
+    for again in ["a=T,f=24,s=2,v=2,i=5", "f=24,s=2,v=2,i=6,a=T", "i=7,f=24,s=2,v=2,a=T"] {
+        let (mut t, mut vt) = term();
+        // Two chunks of the first picture, then nothing more of it.
+        send(&mut t, &mut vt, &format!("{keys},m=1"), &a[..3]);
+        send(&mut t, &mut vt, "m=1", &a[3..6]);
+        send(&mut t, &mut vt, &format!("{again},m=1"), &b[..6]);
+        assert!(send(&mut t, &mut vt, "m=0", &b[6..]).ends_with(";OK\x1b\\"), "{again}");
+        assert_eq!(t.images.len(), 1);
+        assert!(t.images[0].image.rgba.chunks(4).all(|px| px[..3] == [90; 3]), "{again}: only the second picture");
+    }
+    // Sending without showing is the default, so it needs no `a`.
+    let (mut t, mut vt) = term();
+    send(&mut t, &mut vt, &format!("{keys},m=1"), &a[..6]);
+    assert_eq!(send(&mut t, &mut vt, "f=24,s=2,v=2,i=6", &b), "\x1b_Gi=6;OK\x1b\\");
+    assert_eq!(send(&mut t, &mut vt, "a=p,i=6", &[]), "\x1b_Gi=6;OK\x1b\\");
+}
+
+#[test]
+fn a_picture_sent_again_under_its_id_replaces_every_copy() {
+    // See-through frames, which would otherwise show the ones before.
+    let (mut t, mut vt) = term();
+    for shade in [10, 20, 30] {
+        send(&mut t, &mut vt, "a=T,f=32,s=1,v=1,i=4,C=1", &[shade, 0, 0, 128]);
+        vt.feed(&mut t, b"\x1b[5C");
+    }
+    assert_eq!(t.images.iter().map(|p| p.image.rgba[0]).collect::<Vec<_>>(), [30]);
+    // Sent without being shown, it takes the old copies away all the same.
+    send(&mut t, &mut vt, "a=t,f=32,s=1,v=1,i=4", &[40, 0, 0, 128]);
+    assert!(t.images.is_empty());
+}
+
+#[test]
+fn hidden_pictures_do_not_push_out_visible_ones() {
+    let (mut t, mut vt) = term();
+    send(&mut t, &mut vt, "a=T,f=24,s=2,v=2,i=999", &[7; 12]);
+    // A player that numbers its frames, all at one spot.
+    for frame in 1..=300 {
+        send(&mut t, &mut vt, &format!("a=T,f=24,s=2,v=2,C=1,i={frame},q=2"), &[200; 12]);
+    }
+    let ids: Vec<u32> = t.images.iter().map(|p| p.ids.unwrap().0).collect();
+    assert_eq!((ids[0], *ids.last().unwrap()), (999, 300));
+    assert!(ids.len() < 10, "{} kept", ids.len());
+}
+
+#[test]
+fn a_covered_picture_is_not_drawn_until_the_one_over_it_goes() {
+    use alef_term::{font::Fonts, render::{DrawOpts, Renderer, Target}, color::Rgb, font::RasterGlyph, sixel::Image};
+    /// Records which pictures are drawn.
+    struct Pictures(Vec<u64>);
+    impl Target for Pictures {
+        fn width(&self) -> usize { 400 }
+        fn height(&self) -> usize { 300 }
+        fn clear(&mut self, _: Rgb) {}
+        fn fill_rect(&mut self, _: f32, _: f32, _: f32, _: f32, _: Rgb) {}
+        fn glyph(&mut self, _: &RasterGlyph, _: i32, _: i32, _: Rgb) {}
+        fn image(&mut self, img: &Image, _: i32, _: i32) { self.0.push(img.id); }
+    }
+    let mut fonts = Fonts::new(14.0, None).unwrap();
+    let mut drawn = |t: &Terminal| {
+        let mut target = Pictures(Vec::new());
+        Renderer::new().draw(&mut target, t, &mut fonts, &DrawOpts::default());
+        target.0
+    };
+    let (mut t, mut vt) = term();
+    for id in [1, 2] {
+        send(&mut t, &mut vt, &format!("a=T,f=24,s=2,v=2,C=1,i={id}"), &[200; 12]);
+    }
+    let (under, over) = (t.images[0].image.id, t.images[1].image.id);
+    assert_eq!(drawn(&t), [over]);
+    send(&mut t, &mut vt, "a=d,d=i,i=2", &[]);
+    assert_eq!(drawn(&t), [under]);
+}

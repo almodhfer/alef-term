@@ -503,7 +503,9 @@ impl Layouter {
                 }
             }
             // The blank between two words may be what the row above left over.
-            let opens_row = s == 0 || (s == 1 && self.items[0].ch == ' ' && self.items[0].marks.is_empty());
+            // With another at the end of that row, the two separate columns.
+            let opens_row = s == 0 || (s == 1 && self.items[0].ch == ' ' && self.items[0].marks.is_empty()
+                && !ctx.pre.ends_with(' '));
             let base = match mode {
                 BidiMode::Auto => match ctx.base {
                     Some(rtl) if opens_row => Some(if rtl { Level::rtl() } else { Level::ltr() }),

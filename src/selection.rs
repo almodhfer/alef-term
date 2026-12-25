@@ -23,28 +23,38 @@ pub struct Selection {
 
 /// How the lines of a terminal were numbered before output or a new window size
 /// moved them. A selection counts lines from the start of the history.
-pub struct Numbering {
+struct Numbering {
     size: (usize, usize),
     in_alt: bool,
     history: usize,
     scrolled: u64,
+    resets: u64,
+}
+
+/// Run `change`, which prints to the terminal or resizes it, and keep
+/// `selection` on the text it was made on.
+pub fn keep_selection<R>(term: &mut Terminal, selection: &mut Option<Selection>, change: impl FnOnce(&mut Terminal) -> R) -> R {
+    let before = Numbering::of(term);
+    let result = change(term);
+    *selection = selection.and_then(|s| before.follow(s, term));
+    result
 }
 
 impl Numbering {
-    pub fn of(term: &Terminal) -> Numbering {
+    fn of(term: &Terminal) -> Numbering {
         let g = &term.grid;
-        Numbering { size: (g.rows, g.cols), in_alt: g.in_alt(), history: g.scrollback.len(), scrolled: g.scrolled }
+        Numbering {
+            size: (g.rows, g.cols), in_alt: g.in_alt(), history: g.scrollback.len(), scrolled: g.scrolled, resets: term.resets,
+        }
     }
 
     /// `selection`, made then, on the same text now. `None` when that text is
     /// gone, or is no longer where it could be followed to.
-    pub fn follow(&self, selection: Selection, term: &Terminal) -> Option<Selection> {
+    fn follow(&self, selection: Selection, term: &Terminal) -> Option<Selection> {
         let now = Numbering::of(term);
         // Another width breaks lines elsewhere, and another screen has other
-        // text. With the size unchanged, counting only ever goes back when the
-        // terminal is reset.
-        let reset = now.scrolled < self.scrolled && now.size == self.size;
-        if now.size.1 != self.size.1 || now.in_alt != self.in_alt || reset {
+        // text.
+        if now.size.1 != self.size.1 || now.in_alt != self.in_alt || now.resets != self.resets {
             return None;
         }
         if now.in_alt {
@@ -144,7 +154,7 @@ pub fn selected_text(term: &Terminal, sel: Selection) -> String {
         } else if !out.is_empty() {
             out.push('\n');
         }
-        if row.wrapped {
+        if term.grid.runs_on(abs_line as isize) {
             out.push_str(&line);
             pending_wrap = true;
         } else {
@@ -200,11 +210,11 @@ pub fn word_at(term: &Terminal, line: usize, cell: usize) -> Option<Span> {
 /// rows soft-wrapped onto it either side. For a triple click.
 pub fn logical_line(term: &Terminal, line: usize) -> (usize, usize) {
     let mut first = line;
-    while first > 0 && term.grid.line(first as isize - 1).is_some_and(|r| r.wrapped) {
+    while first > 0 && term.grid.runs_on(first as isize - 1) {
         first -= 1;
     }
     let mut last = line;
-    while term.grid.line(last as isize).is_some_and(|r| r.wrapped)
+    while term.grid.runs_on(last as isize)
         && term.grid.line(last as isize + 1).is_some()
     {
         last += 1;

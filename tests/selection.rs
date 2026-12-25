@@ -2,7 +2,7 @@
 
 use alef_term::font::Fonts;
 use alef_term::layout::Layouter;
-use alef_term::selection::{selected_text, url_at, word_at, Numbering, Selection};
+use alef_term::selection::{selected_text, url_at, word_at, keep_selection, Selection};
 use alef_term::term::{BidiMode, Terminal, Vt};
 
 fn term(rows: usize, cols: usize, input: &str) -> Terminal {
@@ -278,10 +278,9 @@ fn a_selection_stays_on_its_text_through_output_and_a_new_height() {
         ] {
             let mut t = shell(history);
             let line = t.grid.scrollback.len() + 2;
-            let (s, before) = (sel((line, 0), (line, 9)), Numbering::of(&t));
-            change(&mut t);
-            let now = before.follow(s, &t).expect("still there");
-            assert_eq!(selected_text(&t, now), "line 15", "history of {history}");
+            let mut s = Some(sel((line, 0), (line, 9)));
+            keep_selection(&mut t, &mut s, change);
+            assert_eq!(selected_text(&t, s.expect("still there")), "line 15", "history of {history}");
         }
     }
 }
@@ -291,9 +290,9 @@ fn a_selection_is_dropped_when_its_text_is_somewhere_else() {
     let follows = |start: &str, change: &dyn Fn(&mut Terminal)| {
         let mut t = term(5, 10, "1\r\n2\r\n3\r\n4\r\n5");
         Vt::new().feed(&mut t, start.as_bytes());
-        let before = Numbering::of(&t);
-        change(&mut t);
-        before.follow(sel((1, 0), (1, 5)), &t).is_some()
+        let mut s = Some(sel((1, 0), (1, 5)));
+        keep_selection(&mut t, &mut s, change);
+        s.is_some()
     };
     // The shell behind a full-screen program gave lines to the history.
     assert!(!follows("\x1b[?1049h", &|t| t.resize(3, 10)));
@@ -301,4 +300,14 @@ fn a_selection_is_dropped_when_its_text_is_somewhere_else() {
     assert!(!follows("", &|t| t.resize(5, 8)), "another width");
     assert!(!follows("", &|t| Vt::new().feed(t, b"\x1b[?1049h")), "another screen");
     assert!(!follows("\r\n6", &|t| Vt::new().feed(t, b"\x1bc")), "a reset");
+}
+
+#[test]
+fn a_reset_drops_the_selection_however_much_comes_after_it() {
+    for (start, after) in [("one\r\ntwo", "\x1bcnew1\r\nnew2"), ("1\r\n2\r\n3\r\n4\r\n5\r\n6", "\x1bca\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng")] {
+        let mut t = term(5, 10, start);
+        let mut s = Some(sel((1, 0), (1, 5)));
+        keep_selection(&mut t, &mut s, |t| Vt::new().feed(t, after.as_bytes()));
+        assert_eq!(s, None, "{after:?}");
+    }
 }

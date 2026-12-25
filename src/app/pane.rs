@@ -9,7 +9,7 @@ use crate::gpu::Gpu;
 use crate::pty::Pty;
 use crate::render::Renderer;
 use crate::search::Index;
-use crate::selection::Numbering;
+use crate::selection::keep_selection;
 use crate::term::{Modes, Terminal, Vt};
 use std::sync::Arc;
 use winit::dpi::{LogicalSize, PhysicalPosition};
@@ -353,14 +353,14 @@ impl Pane {
         let Some(pty) = &self.pty else { return };
         let was_at_bottom = self.scroll.at_bottom();
         let retired_before = self.term.grid.scrolled;
-        let lines_before = Numbering::of(&self.term);
-        let result = pty.drain(|bytes| self.vt.feed(&mut self.term, bytes));
+        let result = keep_selection(&mut self.term, &mut self.selection, |term| {
+            pty.drain(|bytes| self.vt.feed(term, bytes))
+        });
         self.pty_pending = result.yielded;
         if result.bytes > 0 {
             self.epoch += 1;
             // A full reset starts counting again.
             let retired = self.term.grid.scrolled.saturating_sub(retired_before) as f32;
-            self.selection = self.selection.and_then(|s| lines_before.follow(s, &self.term));
 
             if was_at_bottom {
                 // Following the tail: stay pinned to the live screen.
@@ -429,9 +429,7 @@ impl Pane {
         let cols = (((size.width as f32 - 2.0 * px) / cw).floor() as usize).max(1);
         let rows = (((size.height as f32 - 2.0 * py - self.tab_bar_height()) / ch).floor() as usize).max(1);
         if cols != self.term.grid.cols || rows != self.term.grid.rows {
-            let lines_before = Numbering::of(&self.term);
-            self.term.resize(rows, cols);
-            self.selection = self.selection.and_then(|s| lines_before.follow(s, &self.term));
+            keep_selection(&mut self.term, &mut self.selection, |term| term.resize(rows, cols));
             self.epoch += 1;
         }
         self.term.set_cell_px(cw, ch);

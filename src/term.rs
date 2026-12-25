@@ -42,6 +42,8 @@ impl Placed {
 /// long session of plots or video cannot fill memory.
 const MAX_IMAGE_BYTES: usize = 128 << 20;
 const MAX_IMAGES: usize = 256;
+/// Pictures kept behind another that hides them.
+const MAX_COVERED: usize = 4;
 
 bitflags::bitflags! {
     /// DEC private and ANSI modes we actually act on.
@@ -170,6 +172,8 @@ pub struct Terminal {
     pub notifications: Vec<Notification>,
     /// An OSC 99 notification still receiving chunks, with its id.
     kitty_notification: Option<(String, Notification)>,
+    /// Full resets so far. Nothing on screen before one is there after it.
+    pub resets: u64,
     /// The last character printed, for REP to repeat.
     last_char: Option<char>,
     /// Current OSC 8 hyperlink, applied to printed cells.
@@ -204,6 +208,7 @@ impl Terminal {
             clipboard_write: None,
             notifications: Vec::new(),
             kitty_notification: None,
+            resets: 0,
             last_char: None,
             link: None,
             dec_graphics: false,
@@ -224,6 +229,9 @@ impl Terminal {
         self.replies.extend_from_slice(reply.as_bytes());
         match command {
             Command::Display(image, placement) => {
+                if let Some((id, _)) = placement.ids.filter(|_| placement.sent) {
+                    self.images.retain(|p| p.ids.is_none_or(|(i, _)| i != id));
+                }
                 let image = self.fit_to_cells(image, &placement);
                 self.place_image(image, placement.ids, placement.moves_cursor);
             }
@@ -272,10 +280,21 @@ impl Terminal {
             let moved = ids.is_some_and(|(_, placement)| placement != 0) && p.ids == ids;
             !replaced && !moved
         });
+        // Only a few are kept behind it, for a program that takes it away again.
+        // One that numbers the frames of a video never does.
+        let mut extra = self.images.iter().filter(|p| new.covers(p)).count().saturating_sub(MAX_COVERED);
+        self.images.retain(|p| {
+            let drop = extra > 0 && new.covers(p);
+            extra -= drop as usize;
+            !drop
+        });
         self.images.push(new);
         let mut bytes: usize = self.images.iter().map(|p| p.image.rgba.len()).sum();
         while self.images.len() > MAX_IMAGES || (bytes > MAX_IMAGE_BYTES && self.images.len() > 1) {
-            bytes -= self.images.remove(0).image.rgba.len();
+            // One nobody can see goes before one that is on show.
+            let covered = |i: usize| self.images[i + 1..].iter().any(|over| over.covers(&self.images[i]));
+            let oldest = (0..self.images.len()).find(|&i| covered(i)).unwrap_or(0);
+            bytes -= self.images.remove(oldest).image.rgba.len();
         }
 
         // The cursor moves below the image, scrolling if it runs off the bottom.
@@ -1256,6 +1275,10 @@ impl Perform for Terminal {
                     // part of it on the screen.
                     let (top, alt, cell_h) = (self.grid.scrolled, self.grid.in_alt(), self.cell_px.1);
                     self.images.retain(|p| p.on_alt != alt || p.line + p.rows(cell_h) <= top);
+                    // What is printed next does not continue the history.
+                    if let Some(above) = self.grid.scrollback.back_mut().filter(|_| !alt) {
+                        above.wrapped = false;
+                    }
                 }
                 match arg(0) {
                     0 => {
@@ -1511,7 +1534,9 @@ impl Perform for Terminal {
                 let palette = self.default_palette.clone();
                 let cell_px = self.cell_px;
                 let bidi_mode = self.bidi_mode;
+                let resets = self.resets + 1;
                 *self = Terminal::new(rows, cols, sb);
+                self.resets = resets;
                 self.set_palette(palette);
                 self.cell_px = cell_px;
                 self.bidi_mode = bidi_mode;

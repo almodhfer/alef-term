@@ -38,7 +38,16 @@ fn open_url(url: &str) -> bool {
 impl Pane {
     /// A button pressed or released: on a tab, for the program, or to select.
     pub(super) fn mouse_button(&mut self, state: ElementState, button: MouseButton) {
-        if self.commands.is_some() || self.picker.is_some() { return; }
+        if state == ElementState::Pressed {
+            // The release of an earlier click on a link may have gone elsewhere.
+            self.link_click = false;
+        }
+        if self.commands.is_some() || self.picker.is_some() {
+            if state == ElementState::Released {
+                self.end_drag();
+            }
+            return;
+        }
         // A drag that ends over the tab bar still has to end.
         let ends_drag = state == ElementState::Released && self.mouse_held.is_some();
         if let Some(index) = self.tab_at(self.pointer).filter(|_| !ends_drag) {
@@ -133,6 +142,13 @@ impl Pane {
         }
     }
 
+    /// Forget a button held down: its release will not be seen here.
+    pub(super) fn end_drag(&mut self) {
+        self.selecting = false;
+        self.mouse_held = None;
+        self.link_click = false;
+    }
+
     /// The pointer moved, possibly dragging a selection.
     pub(super) fn mouse_moved(&mut self, position: PhysicalPosition<f64>) {
         self.pointer = position;
@@ -147,10 +163,11 @@ impl Pane {
                 return;
             }
             if self.selecting {
-                if let Some(s) = &mut self.selection {
-                    s.end = (hit.line, hit.cell);
-                    self.needs_redraw = true;
-                }
+                // Output may have carried off all that was selected so far.
+                let here = (hit.line, hit.cell);
+                let start = self.selection.unwrap_or(Selection { start: here, end: here, block: self.modifiers.alt_key() });
+                self.selection = Some(Selection { end: here, ..start });
+                self.needs_redraw = true;
             }
         }
     }

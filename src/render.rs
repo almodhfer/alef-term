@@ -478,10 +478,10 @@ impl Renderer {
             // margin has not ended, so its letters must still take their joined
             // forms on both sides of the break.
             let pre = match term.grid.line(abs - 1) {
-                Some(prev) if prev.wrapped => row_tail(prev, cols),
+                Some(prev) if term.grid.runs_on(abs - 1) => row_tail(prev, cols),
                 _ => String::new(),
             };
-            let post = if row.wrapped {
+            let post = if term.grid.runs_on(abs) {
                 match term.grid.line(abs + 1) {
                     Some(next) => row_head(next, cols),
                     None => String::new(),
@@ -505,7 +505,7 @@ impl Renderer {
                 self.cache.insert(key, fresh);
             }
             let layout = self.cache.get(&key).expect("just inserted");
-            if row.wrapped {
+            if term.grid.runs_on(abs) {
                 continues = layout.continues;
             }
             let y = grid_top + (ri as f32 + frac) * cell_h;
@@ -1061,14 +1061,19 @@ fn row_tail(row: &crate::grid::Row, cols: usize) -> String {
 fn direction_above(grid: &crate::grid::Grid, abs: isize, cols: usize) -> Option<bool> {
     /// Far enough for any sentence, and a bound on one endless line of data.
     const MAX_ROWS: isize = 50;
-    let wraps = |line: isize| grid.line(line).is_some_and(|r| r.wrapped);
+    let wraps = |line: isize| grid.runs_on(line);
     let mut from = abs;
     while wraps(from - 1) && abs - from < MAX_ROWS {
         from -= 1;
     }
     // Row by row, as they would be drawn: the row a sentence starts on decides
     // for the rest of it.
-    (from..abs).filter_map(|line| grid.line(line)).fold(None, |base, row| {
+    // Two blanks separate columns, with one on each side of the margin too.
+    let edge_blank = |line: isize, last: bool| grid.line(line).and_then(|r| {
+        if last { r.cells.iter().take(cols).last() } else { r.cells.first() }
+    }).is_some_and(|c| c.ch == ' ' && !c.attrs.contains(Attrs::WIDE_SPACER));
+    (from..abs).filter_map(|line| Some((line, grid.line(line)?))).fold(None, |base: Option<bool>, (line, row)| {
+        let base = base.filter(|_| !(edge_blank(line, false) && edge_blank(line - 1, true)));
         let text: String = row.cells.iter().take(cols)
             .filter(|c| !c.attrs.contains(Attrs::WIDE_SPACER))
             .map(|c| c.ch)

@@ -33,6 +33,9 @@ pub struct Placement {
     pub columns: Option<u32>,
     pub rows: Option<u32>,
     pub moves_cursor: bool,
+    /// The image was sent with this command. If its id was in use, that image
+    /// and every placement of it are gone.
+    pub sent: bool,
 }
 
 pub enum Delete {
@@ -48,6 +51,8 @@ pub struct Decoder {
     pending_keys: HashMap<String, String>,
     /// Whether a chunked transfer is under way, even if nothing arrived yet.
     receiving: bool,
+    /// Whether a chunk of it came with only `m` and `q`, as the protocol says.
+    bare_chunks: bool,
     /// Images kept for placing by id, oldest first.
     stored: Vec<(u32, Arc<Image>)>,
 }
@@ -95,15 +100,18 @@ impl Decoder {
         let (control, payload) = body.split_once(';').unwrap_or((body, ""));
         let keys = parse_keys(control);
 
-        // A program stopped halfway through a picture never sends the rest. A
-        // command that is not more of the same picture ends the wait for it:
-        // a delete, or an action with keys the first chunk did not have.
+        // A program stopped halfway through a picture never sends the rest, so
+        // a command that is not more of it ends the wait. Later chunks carry
+        // only `m` and `q`. Some programs repeat every key instead, which is
+        // allowed for as long as they have done so each time.
         let deletes = keys.get("a").is_some_and(|a| a == "d");
-        let differs = || keys.iter().any(|(k, v)| k != "m" && k != "q" && self.pending_keys.get(k) != Some(v));
-        if self.receiving && (deletes || keys.contains_key("a") && differs()) {
+        let mut named = keys.iter().filter(|(k, _)| *k != "m" && *k != "q").peekable();
+        let bare = named.peek().is_none();
+        if self.receiving && !bare && (deletes || self.bare_chunks || named.any(|(k, v)| self.pending_keys.get(k) != Some(v))) {
             self.receiving = false;
             self.pending = Vec::new();
         }
+        self.bare_chunks = self.receiving && (bare || self.bare_chunks);
 
         if deletes {
             return (self.delete(&keys), String::new());
@@ -140,6 +148,7 @@ impl Decoder {
             columns: num(keys, "c").filter(|&n| n > 0),
             rows: num(keys, "r").filter(|&n| n > 0),
             moves_cursor: num(keys, "C") != Some(1),
+            sent: keys.get("a").is_some_and(|a| a == "T"),
         };
         if num(keys, "U") == Some(1) {
             return Err("ENOTSUP:Unicode placeholders are not supported");
@@ -149,7 +158,7 @@ impl Decoder {
             "q" => decode(keys, encoded).map(|_| Command::None),
             "t" => {
                 self.store(id, Arc::new(decode(keys, encoded)?));
-                Ok(Command::None)
+                Ok(id.map_or(Command::None, |id| Command::Delete(Delete::Id(id, 0))))
             }
             "T" => {
                 let image = Arc::new(decode(keys, encoded)?);

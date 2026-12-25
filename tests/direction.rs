@@ -3,6 +3,7 @@ use alef_term::color::Palette;
 use alef_term::font::Fonts;
 use alef_term::layout::{direction_at_end, Layouter, RowContext};
 use alef_term::render::{Canvas, DrawOpts, Renderer};
+use alef_term::selection::{logical_line, selected_text, Selection};
 use alef_term::term::{BidiMode, Terminal, Vt};
 
 /// Characters of each row as drawn, left to right.
@@ -79,4 +80,39 @@ fn a_sentence_that_wraps_just_before_a_space_keeps_its_direction() {
     assert_eq!(drawn[0], " مث README");
     // Two blanks set off a column of their own, which reads by its own words.
     assert_eq!(rows("افتح الملف  README ثم", 3, 10)[1], "  README ث");
+}
+
+#[test]
+fn two_blanks_across_the_margin_still_separate_columns() {
+    // One blank ends the first row and the other starts the second, which then
+    // reads by its own words, as it does when the text fits on one row.
+    let text = "افتح الملف  README ثم";
+    assert_eq!(rows(text, 2, 11)[1], " README مث");
+    assert!(rows(text, 1, 40)[0].ends_with("README مث"));
+    // The same once the first row is above the screen.
+    assert_eq!(rows(&format!("{text}\r\n"), 2, 11)[0], " README مث");
+}
+
+#[test]
+fn a_cleared_or_other_screen_does_not_continue_the_history_above_it() {
+    // The command wraps, its first row scrolls into the history and the second
+    // is at the top of the screen when something else takes its place.
+    let above = "echo one two three\r\n\r\n";
+    let alone = rows("سلام vim", 1, 12)[0].clone();
+    assert_eq!(alone, "vim مالس");
+    for next in ["\x1b[H\x1b[2J", "\x1b[H\x1b[J", "\x1b[?1049h\x1b[H"] {
+        assert_eq!(rows(&format!("{above}{next}سلام vim"), 3, 12)[0], alone, "{next:?}");
+        // Nor do the two become one line when copied.
+        let mut term = Terminal::new(3, 12, 100);
+        Vt::new().feed(&mut term, format!("{above}{next}top").as_bytes());
+        let first = term.grid.scrollback.len();
+        assert_eq!(first, 1, "one row in the history");
+        assert_eq!(logical_line(&term, first), (first, first), "{next:?}");
+        let all = Selection { start: (0, 0), end: (first, 11), block: false };
+        assert_eq!(selected_text(&term, all), "echo one two\ntop", "{next:?}");
+    }
+    // Back on the first screen the command is one line again.
+    let mut term = Terminal::new(3, 12, 100);
+    Vt::new().feed(&mut term, format!("{above}\x1b[?1049htop\x1b[?1049l").as_bytes());
+    assert_eq!(logical_line(&term, 0), (0, 1));
 }

@@ -84,7 +84,7 @@ impl Index {
                     self.text.push(fold(c.ch));
                 }
             }
-            if !row.wrapped {
+            if !grid.runs_on(line as isize) {
                 self.text.push('\n');
             }
         }
