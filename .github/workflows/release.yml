@@ -10,14 +10,8 @@ permissions:
   contents: write
 
 jobs:
-  test:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test
-
+  # Test and build on one machine: GitHub is often short of Macs, and a job that
+  # gets none within 15 minutes is cancelled, which stops the release.
   macos:
     runs-on: macos-latest
     steps:
@@ -28,6 +22,7 @@ jobs:
         run: |
           version=$(grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
           [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME does not match version $version"; exit 1; }
+      - run: cargo test
       - run: sh scripts/bundle.sh
       - name: Package
         run: ditto -c -k --keepParent target/bundle/Alef.app "Alef-$GITHUB_REF_NAME-macos-arm64.zip"
@@ -61,7 +56,7 @@ jobs:
           path: alef-term-*.tar.gz
 
   release:
-    needs: [test, macos, linux]
+    needs: [macos, linux]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
