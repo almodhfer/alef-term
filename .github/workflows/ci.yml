@@ -1,6 +1,11 @@
 # Run the tests on every push and pull request. Nothing here needs a display:
 # the tests draw without a window, and the GPU comparison skips itself when
 # there is no GPU.
+#
+# Linux only: GitHub is often short of Macs, and a job that gets none within 15
+# minutes is cancelled, which marks good code as failed. The release runs the
+# same tests on a Mac before it publishes; run `cargo test` on one before
+# tagging.
 name: CI
 
 on:
@@ -20,12 +25,4 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # vim is for the test that types Arabic into a real editor.
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-noto-core fonts-dejavu-core vim
-      - run: cargo test --locked
-
-  macos:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked

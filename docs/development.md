@@ -60,8 +60,10 @@ profile also enables optimization so scrolling and text shaping remain responsiv
 cargo test
 ```
 
-GitHub runs the suite on Linux and macOS for every push and pull request
-([`ci.yml`](../.github/workflows/ci.yml)).
+GitHub runs the suite on Linux for every push and pull request
+([`ci.yml`](../.github/workflows/ci.yml)), and on macOS before a release is
+published ([`release.yml`](../.github/workflows/release.yml)). Run it on a Mac
+before tagging one.
 
 The test suite covers: VT and grid behaviour; the built-in themes, the theme
 picker and saving its choice; font coverage and fallback; the
