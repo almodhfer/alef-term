@@ -165,10 +165,45 @@ impl RowLayout {
     }
 }
 
+/// Returns true for a whitespace-delimited token that is technical syntax
+/// (shortcut `Cmd+Shift+P`, CLI flag `--locked`, path `src/render.rs`, URL,
+/// env assignment, dotted filename/module) rather than ordinary Latin prose.
+fn is_syntax_token(raw: &str) -> bool {
+    let trim = |c: char| {
+        matches!(
+            c,
+            '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | ',' | ';' | ':' | '.' | '!' | '?' | '،' | '؛'
+        )
+    };
+    let tok = raw.trim_matches(trim);
+    if tok.is_empty() {
+        return false;
+    }
+    if tok.starts_with('-') && tok.len() > 1 {
+        return true;
+    }
+    if tok.contains(['+', '/', '\\', '=', '_', '@', '$']) {
+        return true;
+    }
+    let bytes = tok.as_bytes();
+    for i in 1..bytes.len().saturating_sub(1) {
+        if matches!(bytes[i], b'.' | b':')
+            && bytes[i - 1].is_ascii_alphanumeric()
+            && bytes[i + 1].is_ascii_alphanumeric()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// A terminal field can be prose or shell syntax. Keep recognizable prompt
 /// sigils and paths anchored, while applying P2/P3 to ordinary sentences.
 /// This is deliberately small: ambiguous output can use the forced modes.
 fn auto_base(text: &str) -> Option<Level> {
+    if text.is_ascii() {
+        return Some(Level::ltr());
+    }
     let first = text.split_whitespace().next().unwrap_or("");
     let prompt = first.starts_with(['$', '%', '#', '>', '❯', '➜']);
     // A slash also joins Arabic alternatives (و/أو), and a dot also separates
@@ -184,38 +219,101 @@ fn auto_base(text: &str) -> Option<Level> {
     // An English sentence that merely opens with an Arabic word — a glossary
     // entry, "- حفيف (Hafeef): the rustle of leaves" — is still an English
     // sentence. First-strong would flip the whole line, so the script that
-    // carries most of the letters wins; a tie falls back to P2/P3.
+    // carries most of the prose letters wins; a tie falls back to P2/P3.
+    // Technical syntax tokens (shortcuts, flags, paths, URLs, env vars) are
+    // excluded from the Latin count so they do not flip Arabic prose to LTR.
     let (mut ltr, mut rtl) = (0usize, 0usize);
-    for c in text.chars() {
-        match unicode_bidi::bidi_class(c) {
-            BidiClass::L => ltr += 1,
-            BidiClass::R | BidiClass::AL => rtl += 1,
-            _ => {}
+    for tok in text.split_whitespace() {
+        let count_ltr = !is_syntax_token(tok);
+        for c in tok.chars() {
+            match unicode_bidi::bidi_class(c) {
+                BidiClass::L if count_ltr => ltr += 1,
+                BidiClass::R | BidiClass::AL => rtl += 1,
+                _ => {}
+            }
         }
     }
     (ltr > rtl).then(Level::ltr)
+}
+
+#[inline]
+fn is_rtl_char(c: char) -> bool {
+    matches!(unicode_bidi::bidi_class(c), BidiClass::R | BidiClass::AL)
+}
+
+fn leading_prefix_len(
+    ch: &dyn Fn(usize) -> Option<char>,
+    len: usize,
+    rtl_at: &dyn Fn(usize) -> bool,
+) -> usize {
+    let mut off = 0usize;
+    let mut after_ts = false;
+    while off < len {
+        let Some((n, is_ts)) = next_leading_prefix(&|i| ch(off + i), len - off, after_ts) else {
+            break;
+        };
+        if !(off + n..len).any(rtl_at) {
+            break;
+        }
+        off += n;
+        after_ts = is_ts;
+    }
+    off
 }
 
 /// Base direction of the field that reaches the end of `text`, a row above the
 /// first one on screen; `base` is that of the field it continues itself. Rows
 /// below take theirs from [`RowLayout::continues`]; this is only for where
 /// drawing starts.
+#[inline]
+fn is_inline_quoted_box(ch: char, prev: Option<char>, next: Option<char>) -> bool {
+    crate::boxdraw::is_procedural(ch)
+        && matches!(
+            (prev, next),
+            (Some('('), Some(')'))
+                | (Some('['), Some(']'))
+                | (Some('{'), Some('}'))
+                | (Some('«'), Some('»'))
+                | (Some('`'), Some('`'))
+                | (Some('\''), Some('\''))
+                | (Some('"'), Some('"'))
+        )
+}
+
 pub fn direction_at_end(text: &str, base: Option<bool>) -> Option<bool> {
     let mut start = 0;
     let mut blank = false;
-    for (i, c) in text.char_indices() {
-        let barrier = crate::boxdraw::is_procedural(c) || c == '\t';
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    for (idx, &(i, c)) in chars.iter().enumerate() {
+        let prev = idx.checked_sub(1).map(|p| chars[p].1);
+        let next = chars.get(idx + 1).map(|&(_, nc)| nc);
+        let barrier = (crate::boxdraw::is_procedural(c) && !is_inline_quoted_box(c, prev, next))
+            || c == '\t';
         if barrier || (c == ' ' && blank) {
             start = i + c.len_utf8();
         }
         blank = c == ' ';
     }
-    let field = &text[start..];
+    let field = text[start..].trim_start_matches(' ');
     if field.trim().is_empty() {
         return None;
     }
-    base.filter(|_| start == 0)
-        .or_else(|| Some(ParagraphBidiInfo::new(field, auto_base(field)).paragraph_level.is_rtl()))
+    if start == 0 {
+        if let Some(b) = base {
+            return Some(b);
+        }
+    }
+    let body = if field.chars().any(is_rtl_char) {
+        let chars: Vec<char> = field.chars().collect();
+        let ch = |i: usize| chars.get(i).copied();
+        let rtl_at = |i: usize| chars.get(i).is_some_and(|&c| is_rtl_char(c));
+        let off = leading_prefix_len(&ch, chars.len(), &rtl_at);
+        let byte_off = field.char_indices().nth(off).map_or(field.len(), |(b, _)| b);
+        &field[byte_off..]
+    } else {
+        field
+    };
+    Some(ParagraphBidiInfo::new(body, auto_base(body)).paragraph_level.is_rtl())
 }
 
 /// Whether two cells differ in colour the way a line number does from its line.
@@ -238,11 +336,171 @@ enum SegMode {
     Normal,
 }
 
+/// Match a leading ISO timestamp (`YYYY-MM-DD[T ]HH:MM:SS([.,]frac 1..=9)?(Z|[+-]HH:?MM)?`
+/// or `HH:MM:SS([.,]frac 1..=9)?`) followed by a single space.
+/// `ch(i)` must return `None` for out-of-bounds indices or characters with combining marks.
+fn iso_timestamp_len(ch: &dyn Fn(usize) -> Option<char>, len: usize) -> Option<usize> {
+    let two_digits = |i: usize| -> Option<u8> {
+        let a = ch(i)?.to_digit(10)?;
+        let b = ch(i + 1)?.to_digit(10)?;
+        Some((a * 10 + b) as u8)
+    };
+    let mut p = 0;
+    let has_date = (0..4).all(|i| ch(i).is_some_and(|c| c.is_ascii_digit()))
+        && ch(4) == Some('-')
+        && two_digits(5).is_some_and(|m| (1..=12).contains(&m))
+        && ch(7) == Some('-')
+        && two_digits(8).is_some_and(|d| (1..=31).contains(&d))
+        && matches!(ch(10), Some('T' | ' '));
+    if has_date {
+        p = 11;
+    }
+    if !(two_digits(p).is_some_and(|h| h <= 23)
+        && ch(p + 2) == Some(':')
+        && two_digits(p + 3).is_some_and(|m| m <= 59)
+        && ch(p + 5) == Some(':')
+        && two_digits(p + 6).is_some_and(|s| s <= 60))
+    {
+        return None;
+    }
+    p += 8;
+    if matches!(ch(p), Some('.' | ',')) {
+        p += 1;
+        let start = p;
+        while p < len && ch(p).is_some_and(|c| c.is_ascii_digit()) {
+            p += 1;
+        }
+        if !(1..=9).contains(&(p - start)) {
+            return None;
+        }
+    }
+    if has_date {
+        if ch(p) == Some('Z') {
+            p += 1;
+        } else if matches!(ch(p), Some('+' | '-')) {
+            p += 1;
+            if !two_digits(p).is_some_and(|h| h <= 23) {
+                return None;
+            }
+            p += 2;
+            if ch(p) == Some(':') {
+                p += 1;
+            }
+            if !two_digits(p).is_some_and(|m| m <= 59) {
+                return None;
+            }
+            p += 2;
+        }
+    }
+    (p < len && ch(p) == Some(' ')).then_some(p + 1)
+}
+
+fn is_mixed_hex_sha(ch: &dyn Fn(usize) -> Option<char>, start: usize, end: usize) -> bool {
+    let (mut has_digit, mut has_alpha) = (false, false);
+    for i in start..end {
+        match ch(i) {
+            Some(c) if c.is_ascii_digit() => has_digit = true,
+            Some(c) if c.is_ascii_hexdigit() => has_alpha = true,
+            _ => return false,
+        }
+    }
+    has_digit && has_alpha
+}
+
+const LOG_LEVEL_TAGS: &[&str] = &[
+    "TRACE", "DEBUG", "INFO", "WARN", "WARNING", "ERROR", "ERR", "FATAL", "CRITICAL",
+];
+
+/// Match a leading bracketed ASCII machine tag followed by optional `:` and `' '`.
+///
+/// Immediately after an ISO timestamp, any 1..=32 char printable ASCII tag with
+/// at least one ASCII alphanumeric is accepted. Standalone brackets match only:
+/// - standard log severity levels (`[WARN]`, `[INFO]`, `[ERROR]`, ...), or
+/// - git commit ref+SHA tags (`[main a3f9c21]`, `[feature/rtl 9f8e7d6]`).
+///
+/// Checklists (`[ ]`, `[x]`), citations (`[1]`, `[a]`, `[ب]`), and arbitrary
+/// bracketed prose (`[Hello world!]`, `[Ref A]`, `[sic]`) are never peeled.
+fn bracket_tag_len(ch: &dyn Fn(usize) -> Option<char>, len: usize, after_ts: bool) -> Option<usize> {
+    if ch(0) != Some('[') {
+        return None;
+    }
+    let mut inner = String::new();
+    let mut i = 1;
+    while i < len {
+        let c = ch(i)?;
+        if c == ']' {
+            if !(1..=32).contains(&inner.len()) {
+                return None;
+            }
+            let matched = if after_ts {
+                inner.bytes().any(|b| b.is_ascii_alphanumeric())
+            } else if LOG_LEVEL_TAGS.iter().any(|lvl| inner.eq_ignore_ascii_case(lvl)) {
+                true
+            } else if let Some((branch, sha)) = inner.split_once(' ') {
+                !branch.is_empty()
+                    && !branch.contains(' ')
+                    && (7..=40).contains(&sha.len())
+                    && sha.bytes().all(|b| b.is_ascii_hexdigit())
+                    && sha.bytes().any(|b| b.is_ascii_digit())
+                    && sha.bytes().any(|b| b.is_ascii_alphabetic())
+            } else {
+                false
+            };
+            if !matched {
+                return None;
+            }
+            let mut end = i + 1;
+            if ch(end) == Some(':') {
+                end += 1;
+            }
+            return (end < len && ch(end) == Some(' ')).then_some(end + 1);
+        }
+        if !c.is_ascii() || c.is_ascii_control() || c == '[' || i > 32 {
+            return None;
+        }
+        inner.push(c);
+        i += 1;
+    }
+    None
+}
+
+/// Match a leading full SHA-1 (40) or SHA-256 (64) ASCII hex digest containing
+/// at least one digit and one hex letter, followed by a single space.
+/// Short bare hex tokens (e.g. 7–8 chars) are intentionally excluded because
+/// they collide with real words/years such as `cafe2026`.
+fn full_hex_sha_len(ch: &dyn Fn(usize) -> Option<char>, len: usize) -> Option<usize> {
+    let mut i = 0;
+    while i < len && ch(i).is_some_and(|c| c.is_ascii_hexdigit()) {
+        i += 1;
+    }
+    (matches!(i, 40 | 64)
+        && is_mixed_hex_sha(ch, 0, i)
+        && i < len
+        && ch(i) == Some(' '))
+    .then_some(i + 1)
+}
+
+fn next_leading_prefix(
+    ch: &dyn Fn(usize) -> Option<char>,
+    len: usize,
+    after_ts: bool,
+) -> Option<(usize, bool)> {
+    if let Some(n) = iso_timestamp_len(ch, len) {
+        return Some((n, true));
+    }
+    if let Some(n) = bracket_tag_len(ch, len, after_ts) {
+        return Some((n, false));
+    }
+    if let Some(n) = full_hex_sha_len(ch, len) {
+        return Some((n, false));
+    }
+    None
+}
+
 /// Split the field `items[ts..te]` into `(start, end, mode)` segments,
 /// keeping the parts that are structure rather than text where they were sent.
 ///
-/// Two shapes are recognised, and only in a field that holds right-to-left
-/// text at all:
+/// The recognised shapes apply only in a field that holds right-to-left text:
 ///
 /// - An editor's line number: digits opening the row or a pane beside a file
 ///   tree, one blank, then text in a different colour. Left in the paragraph,
@@ -252,9 +510,17 @@ enum SegMode {
 ///   borders do, so the columns keep their order and each reorders inside
 ///   itself. A delimiter followed by a blank is punctuation and stays text.
 ///
+/// Leading technical prefixes (ISO timestamps, machine bracket tags, full
+/// 40/64-char hex digests) are peeled into a left-pinned barrier segment so
+/// timestamp columns stay straight with surrounding English log lines while
+/// the Arabic message reorders cleanly beside them. (When `rtl_align` is
+/// enabled, they instead stay inside the single segment with draw-time
+/// `LRI…PDI` so the prefix sits intact LTR at the right start of the line.)
+///
 /// An Arabic sentence that merely opens with a number — "3 كتب", "1. أولا" —
-/// matches neither and remains one right-to-left paragraph.
-// Keep out of layout_row_ctx's hot segmentation loop to avoid bloating register pressure on non-RTL rows.
+/// or citation `[1] العنصر الأول` matches none of these and remains one
+/// right-to-left paragraph.
+// Keep out of layout_row_ctx's hot non-RTL loop to avoid LLVM register pressure.
 #[inline(never)]
 fn structured_fields(
     items: &[Item],
@@ -265,7 +531,7 @@ fn structured_fields(
     out: &mut Vec<(usize, usize, SegMode)>,
 ) {
     let blank = |it: &Item| it.ch == ' ' && it.marks.is_empty();
-    let rtl = |it: &Item| matches!(unicode_bidi::bidi_class(it.ch), BidiClass::R | BidiClass::AL);
+    let rtl = |it: &Item| is_rtl_char(it.ch);
     if !items[ts..te].iter().any(rtl) {
         out.push((ts, te, SegMode::Normal));
         return;
@@ -279,6 +545,20 @@ fn structured_fields(
     {
         out.push((ts, ts + d + 1, SegMode::Barrier));
         ts += d + 1;
+    }
+
+    // Peel recognized leading prefixes into a left-pinned barrier segment so
+    // timestamp/tag/digest columns stay straight with surrounding English log
+    // lines while the Arabic message resolves RTL beside them.
+    if leads {
+        let slice = &items[ts..te];
+        let ch = |i: usize| slice.get(i).filter(|it| it.marks.is_empty()).map(|it| it.ch);
+        let rtl_at = |i: usize| slice.get(i).is_some_and(rtl);
+        let off = leading_prefix_len(&ch, slice.len(), &rtl_at);
+        if off > 0 {
+            out.push((ts, ts + off, SegMode::Barrier));
+            ts += off;
+        }
     }
 
     let d = digits(ts);
@@ -470,8 +750,25 @@ impl Layouter {
         let mut segments: Vec<(usize, usize, SegMode)> = Vec::new();
         {
             let n = self.items.len();
-            let is_barrier_char =
-                |it: &Item| crate::boxdraw::is_procedural(it.ch) || it.ch == '\t';
+            let is_barrier_at = |idx: usize| -> bool {
+                let it = &self.items[idx];
+                if it.ch == '\t' {
+                    return true;
+                }
+                if !crate::boxdraw::is_procedural(it.ch) {
+                    return false;
+                }
+                let prev = idx
+                    .checked_sub(1)
+                    .filter(|&p| self.items[p].marks.is_empty())
+                    .map(|p| self.items[p].ch);
+                let next = self
+                    .items
+                    .get(idx + 1)
+                    .filter(|nx| nx.marks.is_empty())
+                    .map(|nx| nx.ch);
+                !is_inline_quoted_box(it.ch, prev, next)
+            };
             let is_prompt = |it: &Item| row.cells[it.cell].attrs.contains(Attrs::PROMPT);
             let mut i = 0;
             while i < n {
@@ -485,13 +782,13 @@ impl Layouter {
                 } else {
                     0
                 };
-                if is_barrier_char(it) || blank_run >= 2 {
+                if is_barrier_at(i) || blank_run >= 2 {
                     let end = if blank_run >= 2 { i + blank_run } else { i + 1 };
                     segments.push((i, end, SegMode::Barrier));
                     i = end;
                 } else if is_prompt(it) {
                     let start = i;
-                    while i < n && is_prompt(&self.items[i]) && !is_barrier_char(&self.items[i]) {
+                    while i < n && is_prompt(&self.items[i]) && !is_barrier_at(i) {
                         if self.items[i].ch == ' ' && self.items[i].marks.is_empty() {
                             let mut j = i;
                             while j < n
@@ -514,7 +811,7 @@ impl Layouter {
                     let start = i;
                     while i < n {
                         let it = &self.items[i];
-                        if is_barrier_char(it) || is_prompt(it) {
+                        if is_barrier_at(i) || is_prompt(it) {
                             break;
                         }
                         if it.ch == ' ' && it.marks.is_empty() {
@@ -555,9 +852,9 @@ impl Layouter {
                             // The field opens a row or a pane: nothing but
                             // blanks back to the margin or a border.
                             // A row that continues a sentence has no line number.
-                            let leads = ctx.base.is_none() && self.items[..ts].iter().rev()
-                                .find(|it| !blank(it))
-                                .map_or(true, |it| is_barrier_char(it));
+                            let leads = ctx.base.is_none() && (0..ts).rev()
+                                .find(|&k| !blank(&self.items[k]))
+                                .map_or(true, |k| is_barrier_at(k));
                             structured_fields(&self.items, row, ts, te, leads, &mut segments);
                         } else {
                             segments.push((ts, te, SegMode::Normal));
@@ -579,7 +876,6 @@ impl Layouter {
         let last_end = self.items.len();
         // One blank at the end is an ordinary space; more is a barrier.
         let open_end = row.cells.len().min(cols) <= self.items.last().map_or(0, |it| it.cell + it.columns) + 1;
-
         for (s, e, seg_mode) in segments {
             if seg_mode == SegMode::Barrier || !bidi_enabled {
                 // Barrier: strictly logical order, one item per its columns.
@@ -605,7 +901,8 @@ impl Layouter {
             // guess: see BidiMode.
             self.text.clear();
             let caret = self.caret.filter(|&i| i + 1 == e);
-            for i in s..caret.unwrap_or(e) {
+            let text_end = caret.unwrap_or(e);
+            for i in s..text_end {
                 self.items[i].bstart = self.text.len();
                 let it = &self.items[i];
                 self.text.push(it.ch);

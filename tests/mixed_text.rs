@@ -200,3 +200,351 @@ fn osc_133_prompt_with_english_command_keeps_command_left() {
     let out = visual(text, BidiMode::Auto);
     assert_eq!(out, "(base) user@host ~ % echo ملاعلاب ابحرم");
 }
+
+fn visual_w(text: &str, mode: BidiMode, cols: usize) -> String {
+    let mut fonts = Fonts::new(16.0, None).unwrap();
+    let mut term = Terminal::new(1, cols, 0);
+    Vt::new().feed(&mut term, text.as_bytes());
+    let row = &term.grid.screen.rows[0];
+    let layout = Layouter::new().layout_row(row, cols, &mut fonts, mode, true);
+    for cell in 0..cols {
+        assert_eq!(layout.cell_at(layout.column_of(cell)), cell, "bijection failed for {text:?} at cell {cell}");
+    }
+    (0..cols).map(|col| row.cells[layout.cell_at(col)].ch).collect::<String>().trim_end().to_string()
+}
+
+#[test]
+fn leading_commit_tags_and_full_hex_digests_isolate_at_rtl_start() {
+    use alef_term::selection::{selected_text, Selection};
+    let sha40 = "a1b2c3d4e5f6789012345678901234567890abcd ";
+    let sha64 = "a1b2c3d4e5f6789012345678901234567890abcd1234567890abcdef12345678 ";
+    let cases = [
+        (sha40, "إصلاح مشكلة في الترميز"),
+        (sha64, "إصلاح مشكلة في الترميز"),
+        ("[main a3f9c21] ", "إصلاح خطأ في الترميز"),
+        ("[main a3f9c21] ", "إصلاح مشكلة API في لوحة التحكم"),
+        ("[feature/rtl-fix 9f8e7d6] ", "تحديث توثيق الواجهة"),
+    ];
+    for (prefix, msg) in cases {
+        let line = format!("{prefix}{msg}");
+        let p_trim = prefix.trim_end();
+        assert_eq!(
+            visual_w(&line, BidiMode::Auto, 140),
+            format!("{prefix}{}", visual_w(msg, BidiMode::ForceRtl, 140)),
+            "{line}"
+        );
+        // Verify prefix cells stay LTR (brackets unmirrored) and clipboard has zero LRI/PDI.
+        let mut fonts = Fonts::new(16.0, None).unwrap();
+        let mut term = Terminal::new(1, 140, 0);
+        Vt::new().feed(&mut term, line.as_bytes());
+        let layout = Layouter::new().layout_row(&term.grid.screen.rows[0], 140, &mut fonts, BidiMode::Auto, true);
+        for c in 0..p_trim.chars().count() {
+            assert!(!layout.is_rtl(c), "prefix cell {c} must be LTR in {line:?}");
+        }
+        assert_eq!(
+            {
+                let line_len = line.chars().count();
+                let mut tight = Terminal::new(1, line_len, 0);
+                Vt::new().feed(&mut tight, line.as_bytes());
+                Layouter::new().layout_row(&tight.grid.screen.rows[0], line_len, &mut fonts, BidiMode::Auto, true).continues
+            },
+            Some(true),
+            "continuation must be RTL for {line:?}"
+        );
+        let copied = selected_text(&term, Selection {
+            start: (0, 0), end: (0, line.chars().count() - 1), block: false,
+        });
+        assert_eq!(copied, line, "clipboard leaked isolate chars");
+        assert!(!copied.contains('\u{2066}') && !copied.contains('\u{2069}'));
+    }
+    // Colored commit tag preserves prefix pinning and logical text.
+    assert_eq!(
+        visual_w("\x1b[32m[main a3f9c21]\x1b[0m إصلاح خطأ في الترميز", BidiMode::Auto, 140),
+        format!("[main a3f9c21] {}", visual_w("إصلاح خطأ في الترميز", BidiMode::ForceRtl, 140))
+    );
+    // Leading inside a pane after a box-drawing barrier, and after an editor line number.
+    assert_eq!(
+        visual_w("src │[main a3f9c21] إصلاح خطأ", BidiMode::Auto, 140),
+        format!("src │[main a3f9c21] {}", visual_w("إصلاح خطأ", BidiMode::ForceRtl, 140))
+    );
+    assert_eq!(
+        visual_w("\x1b[90m  2 \x1b[0m[main a3f9c21] إصلاح خطأ", BidiMode::Auto, 140),
+        format!("  2 [main a3f9c21] {}", visual_w("إصلاح خطأ", BidiMode::ForceRtl, 140))
+    );
+}
+
+#[test]
+fn leading_iso_timestamps_and_log_tags_isolate_at_rtl_start() {
+    let cases = [
+        ("2026-12-28 20:52:05 [WARN] ", "فرق في رصيد الصفحة #141 بمقدار 0.05 SAR"),
+        ("2026-12-28 20:52:05 [INFO] ", "تم التحقق من الكشف بنجاح (629 صفحة)"),
+        ("2026-12-28 20:52:05,123 [INFO] ", "تم تشغيل الخدمة بنجاح"),
+        ("2026-12-28 20:52:05 [my-svc] ", "اكتمل تحميل الملفات"),
+        ("2026-12-28 20:52:05 [worker-2] [WARN] ", "فرق في الرصيد"),
+        ("2026-12-28T20:52:05Z [INFO] ", "تم تشغيل الخدمة بنجاح"),
+        ("2026-12-28T20:52:05.123Z [INFO] ", "اكتمل الفهرس"),
+        ("2026-12-28T20:52:05.123456789+03:00 [DEBUG] ", "فحص الاستعلام"),
+        ("2026-12-28 20:52:05.5-0500 [ERROR] ", "فشل الاتصال بقاعدة البيانات PostgreSQL"),
+        ("2026-12-28T20:52:05+00:00 ", "تم حفظ الملف"),
+        ("2026-12-28 20:52:05 ", "تم حفظ الملف"),
+        ("20:52:05 [ERROR] ", "فشل قراءة الملف"),
+        ("20:52:05.042 [INFO] ", "تم بدء المعالجة في الخادم"),
+        ("20:52:05 ", "تم تحديث الفهرس"),
+        ("[WARN]: ", "تم تجاوز المهلة المحددة"),
+        ("[ERROR] ", "فشل قراءة الملف"),
+        ("[DEBUG] ", "فحص الاستعلام"),
+        ("[INFO] ", "تم تحميل 120 وثيقة من doc-index الصفحة #42"),
+        ("[CRITICAL] ", "توقف الخادم"),
+        ("[warn] ", "تنبيه خفيف"),
+    ];
+    for (prefix, msg) in cases {
+        let line = format!("{prefix}{msg}");
+        assert_eq!(
+            visual_w(&line, BidiMode::Auto, 140),
+            format!("{prefix}{}", visual_w(msg, BidiMode::ForceRtl, 140)),
+            "{line}"
+        );
+    }
+    // By default (rtl_align = false), the timestamp + [WARN] column stays pinned
+    // left so it lines up straight with surrounding English log lines while the
+    // Arabic message reorders cleanly beside it with 0.05 SAR intact.
+    let warn_line = "2026-12-28 20:52:05 [WARN] فرق في رصيد الصفحة #141 بمقدار 0.05 SAR";
+    let warn_vis = visual_w(warn_line, BidiMode::Auto, 140);
+    assert!(warn_vis.starts_with("2026-12-28 20:52:05 [WARN] "), "expected prefix pinned left, got: {warn_vis:?}");
+    let warn_msg = &warn_vis["2026-12-28 20:52:05 [WARN] ".len()..];
+    assert!(warn_msg.starts_with("SAR 0.05 "), "expected SAR 0.05 at left of RTL message, got: {warn_msg:?}");
+
+    // Verify prefix cells (including `[` and `]`) are LTR (not mirrored) and Arabic cells are RTL.
+    let mut fonts = Fonts::new(16.0, None).unwrap();
+    let mut term = Terminal::new(1, 140, 0);
+    Vt::new().feed(&mut term, warn_line.as_bytes());
+    let layout = Layouter::new().layout_row(&term.grid.screen.rows[0], 140, &mut fonts, BidiMode::Auto, true);
+    for c in 0..26 {
+        assert!(!layout.is_rtl(c), "prefix cell {c} must be LTR");
+    }
+    assert!(layout.is_rtl(27), "first Arabic letter must be RTL");
+
+    // Chained with editor line number, pane barrier, and colon-delimited text.
+    assert_eq!(
+        visual_w("\x1b[90m 12 \x1b[0m2026-12-28 20:52:05 [WARN] فرق في الرصيد", BidiMode::Auto, 140),
+        format!(" 12 2026-12-28 20:52:05 [WARN] {}", visual_w("فرق في الرصيد", BidiMode::ForceRtl, 140))
+    );
+    assert_eq!(
+        visual_w("log │20:52:05 [ERROR] خطأ في الخادم", BidiMode::Auto, 140),
+        format!("log │20:52:05 [ERROR] {}", visual_w("خطأ في الخادم", BidiMode::ForceRtl, 140))
+    );
+    assert_eq!(
+        visual_w("2026-12-28 20:52:05 [WARN] 12:نص عربي", BidiMode::Auto, 140),
+        "2026-12-28 20:52:05 [WARN] 12:يبرع صن"
+    );
+    // Log where message itself starts with a Latin identifier stays LTR after tag.
+    assert_eq!(
+        visual_w("2026-12-28 20:52:05 [INFO] doc-index تم تحميل الصفحة #42", BidiMode::Auto, 140),
+        visual_w("2026-12-28 20:52:05 [INFO] doc-index تم تحميل الصفحة #42", BidiMode::ForceLtr, 140)
+    );
+}
+
+#[test]
+fn wrapped_prefixed_lines_keep_rtl_direction_after_scroll() {
+    use alef_term::layout::direction_at_end;
+    for row1 in [
+        "2026-12-28 20:52:05 [WARN] فرق في رصيد الصفحة #141 بمقدار",
+        "2026-12-28T20:52:05Z [INFO] تم تشغيل الخدمة بنجاح في",
+        "2026-12-28 20:52:05,123 [my-svc] تم تحميل البيانات من",
+        "[main a3f9c21] إصلاح مشكلة API في لوحة التحكم",
+        "a1b2c3d4e5f6789012345678901234567890abcd إصلاح مشكلة في",
+    ] {
+        assert_eq!(direction_at_end(row1, None), Some(true), "expected RTL continuation for: {row1}");
+    }
+    // Non-matching lines must still return LTR.
+    for row1 in [
+        "cafe2026 مطعم جديد في المدينة",
+        "[Hello world!] مرحبا بكم",
+        "2026-12-28 20:52:05 [INFO] doc-index تم تحميل",
+    ] {
+        assert_eq!(direction_at_end(row1, None), Some(false), "expected LTR continuation for: {row1}");
+    }
+    // Already-inherited LTR continuation wins when start == 0.
+    assert_eq!(direction_at_end("2026-12-28 20:52:05 [WARN] نص", Some(false)), Some(false));
+    // Barrier before a prefixed log line resets continuation and peels the prefix.
+    assert_eq!(direction_at_end("log │2026-12-28 20:52:05 [WARN] نص عربي", Some(false)), Some(true));
+}
+
+#[test]
+fn arabic_technical_prose_with_syntax_tokens_stays_rtl() {
+    for text in [
+        "3. لوحة الأوامر: افتح Cmd+Shift+P أو Cmd+Shift+T (سمة) أو Cmd+Shift+F (خط عربي).",
+        "3. لوحة الأوامر: افتح Cmd+Shift+P أو Cmd+Shift+T أو Cmd+Shift+F.",
+        "اضغط Ctrl+Alt+Delete",
+        "اضغط Ctrl+C لإيقاف الخادم",
+        "عدّل src/renderer/metal.rs",
+        "شغّل cargo test --locked --release ثم افتح النتيجة",
+        "تصفح https://example.com/docs/getting-started/install",
+        "عيّن MY_LONG_CONFIG_ENV_VAR=production",
+        "تحديث إعدادات TypeScript وESLint في المشروع",
+        "فحص API عبر curl وjq قبل النشر",
+        "بسم الله الرحمن الرحيم",
+    ] {
+        assert_eq!(
+            visual_w(text, BidiMode::Auto, 140),
+            visual_w(text, BidiMode::ForceRtl, 140),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn short_english_glossaries_stay_left_to_right() {
+    for text in [
+        "- حفيف (Hafeef): the rustle of leaves and turning pages.",
+        "- طرس (Tirs): a written page or parchment, plural طروس.",
+        "حفيف means rustle",
+        "سلام (Salam): peace",
+        "مرحبا: Hello world",
+        "العربية (Arabic): RTL script",
+        "حفيف (Hafeef) وطرس (Tirs) وكتاب (Kitab): three classic Arabic nouns used in manuscripts.",
+        "مرحبا means hello in Arabic",
+    ] {
+        assert_eq!(
+            visual_w(text, BidiMode::Auto, 140),
+            visual_w(text, BidiMode::ForceLtr, 140),
+            "glossary should stay LTR: {text}"
+        );
+    }
+}
+
+#[test]
+fn structured_prefix_hostile_negatives_stay_unsplit() {
+    // Non-matching leading tokens whose first strong char is Arabic remain one RTL paragraph.
+    for text in [
+        "1234567 كتاب جديد",
+        "12345678 رقم طويل",
+        "[ ] مهمة أولى",
+        "[1] العنصر الأول",
+        "[42]: البند الثاني",
+        "[ب] الخيار",
+        "[لا] ليس كذلك",
+        "[معلومة] نص عربي",
+        "[] قوسان فارغان",
+        "10:30 صباحا",
+        "2026 هو عام النجاح",
+        "3.5 مليون مستخدم",
+        "99:99:99 وقت غير صالح",
+        "2026-13-45 20:52:05 تاريخ غير صالح",
+        "قال (نعم) ثم [لا]",
+        "نص [WARN] داخل الجملة",
+        "نص [main a3f9c21] داخل الجملة",
+        "نص 20:52:05 داخل الجملة",
+    ] {
+        assert_eq!(
+            visual_w(text, BidiMode::Auto, 140),
+            visual_w(text, BidiMode::ForceRtl, 140),
+            "should stay RTL unsplit: {text}"
+        );
+    }
+
+    // Non-matching leading Latin/invalid tokens must NOT be peeled (they stay LTR as whole line).
+    for text in [
+        // Short hex-like words & years must NEVER be treated as SHAs.
+        "cafe2026 مطعم جديد",
+        "beef2026 قائمة الأسعار",
+        "facade1 نص عربي",
+        "decade1 نص عربي",
+        "feed123 نص عربي",
+        "defaced النص العربي",
+        "effaced نص عربي",
+        "deadbeef نص عربي",
+        "acceded نص عربي",
+        "coffee1 نص عربي",
+        "a1b2c3d إصلاح مشكلة API في لوحة التحكم",
+        "0123456789abcdef0123456789abcdef012345678 نص",
+        // Non-log standalone brackets, checklists, and prose brackets must NEVER be peeled.
+        "[x] مهمة ثانية",
+        "[a] الخيار",
+        "[Hello world!] مرحبا",
+        "[Ref A] التقرير",
+        "[sic] النص",
+        "[API] النص",
+        "[PDF] التقرير",
+        "[aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa] نص عربي",
+        "[WARN]بدون مسافة",
+        "[INFO][API] نص عربي",
+        "[link](https://example.com) نص",
+        // Malformed timestamps.
+        "2026-12-28T20:52:05. نص عربي",
+        "2026-12-28T20:52:05, نص عربي",
+        "2026-12-28T20:52:05.1234567890Z نص عربي",
+        "20:52:05Z نص عربي",
+        "2026-12-28T20:52:05+25:00 نص عربي",
+        // Shell commands, URLs, pure English, neutral.
+        "echo مرحبا بالعالم يا صديقي",
+        "rg مرحبا src/",
+        "echo مرحبا | grep مرحبا",
+        "https://example.com/2026-12-28T20:52:05Z/a1b2c3d نص",
+        "https://example.com/#a1b2c3d شرح الرابط",
+        "Pure English line with [WARN] and 2026-12-28 20:52:05",
+        "--- ... 123 ---",
+    ] {
+        assert_eq!(
+            visual_w(text, BidiMode::Auto, 140),
+            visual_w(text, BidiMode::ForceLtr, 140),
+            "should stay LTR unsplit: {text}"
+        );
+    }
+
+    // Delimited CSV records and editor line numbers keep existing behavior.
+    assert_eq!(visual_w("903,عنوان,مؤلف,2014", BidiMode::Auto, 140), "903,ناونع,فلؤم,2014");
+    assert_eq!(visual_w("\x1b[90m  7 \x1b[0mنص عربي", BidiMode::Auto, 140), "  7 يبرع صن");
+}
+
+#[test]
+fn inline_quoted_box_drawing_stays_unbroken_rtl_without_breaking_tables() {
+    use alef_term::layout::direction_at_end;
+    let mut fonts = Fonts::new(16.0, None).unwrap();
+
+    // Parenthesized and backtick-quoted box-drawing mentions stay one unbroken RTL run.
+    let paren_line = "* راجع استقامة الخطوط العمودية (│) والأرقام على اليمين واليسار.";
+    let backtick_line = "رمز `│` في النص";
+    for line in [paren_line, backtick_line] {
+        let len = line.chars().count();
+        let mut term = Terminal::new(1, 140, 0);
+        Vt::new().feed(&mut term, line.as_bytes());
+        let row = &term.grid.screen.rows[0];
+        let layout = Layouter::new().layout_row(row, 140, &mut fonts, BidiMode::Auto, true);
+        let box_cell = (0..len).find(|&c| row.cells[c].ch == '│').unwrap();
+        assert!(
+            layout.is_rtl(box_cell),
+            "inline quoted │ must stay inside the RTL run: {line:?}"
+        );
+        // Verify full bijection and unbroken RTL ordering around (│).
+        for cell in 0..140 {
+            assert_eq!(layout.cell_at(layout.column_of(cell)), cell);
+        }
+        assert_eq!(
+            visual_w(line, BidiMode::Auto, 140),
+            visual_w(line, BidiMode::ForceRtl, 140),
+            "Auto and ForceRtl must match for {line:?}"
+        );
+        assert_eq!(
+            direction_at_end(line, None),
+            Some(true),
+            "wrapped continuation must stay RTL for {line:?}"
+        );
+    }
+    // Check parens flank `│` properly in visual order.
+    let vis_paren = visual_w(paren_line, BidiMode::Auto, 140);
+    assert!(
+        vis_paren.contains("(│)") || vis_paren.contains(")│("),
+        "parens must flank │ in visual order: {vis_paren:?}"
+    );
+    assert!(vis_paren.ends_with("عجار *"), "opening '* راجع' must sit on the right: {vis_paren:?}");
+    assert!(vis_paren.starts_with(".راسيللاو") || vis_paren.starts_with(".راسيلاو"), "closing word must sit on the left: {vis_paren:?}");
+
+    let vis_bt = visual_w(backtick_line, BidiMode::Auto, 140);
+    assert!(vis_bt.contains("`│`"), "backticks must flank │: {vis_bt:?}");
+    assert!(vis_bt.ends_with("زمر"), "opening word must sit on the right: {vis_bt:?}");
+
+    // Real table rows must still split on `│` as hard barriers.
+    assert_eq!(visual_w("│افتح README الآن│", BidiMode::Auto, 140), "│نآلا README حتفا│");
+    assert_eq!(visual_w("│ نص │", BidiMode::Auto, 140), "│ صن │");
+}
