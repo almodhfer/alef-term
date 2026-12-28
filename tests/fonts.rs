@@ -9,7 +9,7 @@ use alef_term::term::{BidiMode, Terminal, Vt};
 fn installed(c: char) -> bool {
     let mut db = fontdb::Database::new();
     db.load_system_fonts();
-    let found = db.faces().filter(|f| !f.families.iter().any(|(n, _)| n == "LastResort")).any(|f| {
+    let found = db.faces().filter(|f| !f.families.iter().any(|(n, _)| n.trim_start_matches('.') == "LastResort")).any(|f| {
         db.with_face_data(f.id, |data, index| {
             rustybuzz::ttf_parser::Face::parse(data, index).is_ok_and(|p| p.glyph_index(c).is_some())
         }) == Some(true)
@@ -267,4 +267,17 @@ fn ligatures_can_be_turned_off() {
     let hyphen = fonts.faces[face].hb.glyph_index('-').unwrap().0;
     assert_eq!(plain[1].1, hyphen, "the hyphen of `->` must stay a hyphen");
     let _ = &mut fonts;
+}
+
+#[test]
+fn a_symbol_never_comes_from_a_font_of_placeholder_boxes() {
+    // What Claude Code and others draw beside their text. macOS has a font
+    // that claims every character and draws a boxed question mark for it.
+    let mut fonts = Fonts::with_families(24.0, None, None, None).unwrap();
+    for c in "⏵✻✶✢✳✘⎇☐⧉↯".chars() {
+        let (_, id) = fonts.pick(c, Style::default());
+        let names = fonts.faces[id].hb.names();
+        let name = names.into_iter().filter(|n| n.name_id == 4).find_map(|n| n.to_string()).unwrap_or_default();
+        assert!(!name.contains("LastResort"), "{c} is drawn by {name}");
+    }
 }

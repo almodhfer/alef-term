@@ -338,7 +338,8 @@ const FALLBACK_FAMILIES: &[&str] = &[
 ];
 
 /// Families that claim every character but draw only placeholder boxes;
-/// choosing one would hide a real font further down the list.
+/// choosing one would hide a real font further down the list. Some releases of
+/// macOS put a dot before the name, as for all fonts it hides from menus.
 const PLACEHOLDER_FAMILIES: &[&str] = &["LastResort", "Adobe Blank"];
 
 /// Last-resort absolute paths, for the case where no system font database is
@@ -811,7 +812,7 @@ impl Fonts {
             }) == Some(true)
         };
         let real = |face: &fontdb::FaceInfo| {
-            !face.families.iter().any(|(name, _)| PLACEHOLDER_FAMILIES.contains(&name.as_str()))
+            !face.families.iter().any(|(name, _)| PLACEHOLDER_FAMILIES.contains(&name.trim_start_matches('.')))
         };
         let preferred = FALLBACK_FAMILIES.iter().filter_map(|family| best_face(&self.db, family, Style::default()));
         let others = self.db.faces().filter(|face| face.style == fontdb::Style::Normal);
