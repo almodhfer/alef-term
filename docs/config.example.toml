@@ -21,7 +21,7 @@ scroll_lines = 3            # lines per wheel notch
 touch_scroll = 3            # trackpad multiplier
 alternate_scroll = true     # wheel becomes arrow keys in less, man, ...
 
-cursor_shape = "block"      # block | underline | bar
+cursor_shape = "bar"        # bar | block | underline
 cursor_blink = false
 visual_bell = true
 copy_flash = true          # green edge flash when text is copied

@@ -132,7 +132,7 @@ impl Default for Config {
             startup_cmd: None,
             wheel: Default::default(),
             alternate_scroll: true,
-            cursor_shape: CursorShape::Block,
+            cursor_shape: CursorShape::Bar,
             cursor_blink: false,
             visual_bell: true,
             copy_flash: true,

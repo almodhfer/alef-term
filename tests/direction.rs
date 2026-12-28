@@ -12,6 +12,8 @@ fn rows(text: &str, rows: usize, cols: usize) -> Vec<String> {
     let mut term = Terminal::new(rows, cols, 100);
     term.set_palette(Palette::dark());
     Vt::new().feed(&mut term, text.as_bytes());
+    // A cursor at the end of the text would take a column in it.
+    Vt::new().feed(&mut term, b"\x1b[?25l");
     let (w, h) = ((cols as f32 * fonts.cell_w) as usize + 24, (rows as f32 * fonts.cell_h) as usize + 20);
     let mut buf = vec![0; w * h];
     let mut renderer = Renderer::new();

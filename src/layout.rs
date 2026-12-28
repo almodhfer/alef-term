@@ -15,9 +15,11 @@
 //!    exactly as wide as the columns they own, so the words between two fixed
 //!    points (a Latin letter, a bracket, a border) are spaced evenly within
 //!    the columns they own together; see [`Layouter::place_words`]. Inside
-//!    such a stretch columns follow the letters drawn in them. Backgrounds,
-//!    the selection, the cursor and hit-testing must therefore ask
-//!    [`RowLayout::span`] and [`RowLayout::column_at`] rather than multiply.
+//!    such a stretch columns follow the letters drawn in them, so nothing may
+//!    multiply a column by the cell width. [`RowLayout::span`] and
+//!    [`RowLayout::column_at`] divide the whole row among its columns, for
+//!    backgrounds and clicks; [`RowLayout::drawn`] says where a column's own
+//!    character is, for the cursor and highlights.
 
 use crate::font::{Fonts, Slot, Style};
 use crate::grid::{Attrs, Row};
@@ -57,6 +59,41 @@ pub struct RowContext<'a> {
     /// sentence keeps its direction where the margin breaks it, whatever
     /// language the next row happens to start with.
     pub base: Option<bool>,
+    /// The cell the cursor is on. After the end of a text it takes the place
+    /// of the next letter, which for Arabic is to the left; see [`caret_at`].
+    pub caret: Option<usize>,
+}
+
+/// Stands for the cursor among the characters of a row. It has no glyph, and
+/// is not a blank, so it holds a cell of its own.
+const CARET: char = '\u{200F}';
+
+/// `cell`, when it is where someone typing Arabic would go on: a blank right
+/// after the end of a text that has Arabic in it, or one space further.
+///
+/// Anywhere else the cursor is on a character, or on a blank that no text
+/// reaches, and the row is drawn the same with it as without.
+pub fn caret_at(row: &Row, cols: usize, cell: usize) -> Option<usize> {
+    let cells = &row.cells[..row.cells.len().min(cols)];
+    let blank = |i: usize| {
+        cells.get(i).is_none_or(|c| c.ch == ' ' && c.marks().is_empty() && !c.attrs.contains(Attrs::WIDE_SPACER))
+    };
+    let barrier = |i: usize| cells.get(i).is_some_and(|c| crate::boxdraw::is_procedural(c.ch) || c.ch == '\t');
+    if cell >= cells.len() || !blank(cell) || !(blank(cell + 1) || barrier(cell + 1)) {
+        return None;
+    }
+    let mut end = cell;
+    if end > 0 && blank(end - 1) {
+        end -= 1;
+    }
+    if end == 0 || blank(end - 1) {
+        return None;
+    }
+    // Back to the start of the field.
+    (0..end).rev()
+        .take_while(|&i| !barrier(i) && !(blank(i) && (i == 0 || blank(i - 1))))
+        .any(|i| matches!(unicode_bidi::bidi_class(cells[i].ch), BidiClass::R | BidiClass::AL))
+        .then_some(cell)
 }
 
 #[derive(Default)]
@@ -73,6 +110,9 @@ pub struct RowLayout {
     /// Left edge of each column in pixels, and the right edge of the last.
     /// Empty when every column is one cell wide, as in a row without Arabic.
     edges: Vec<f32>,
+    /// Left edge and width of what is drawn in each column. Unlike `edges` it
+    /// leaves out the room a stretch did not use. Empty when `edges` is.
+    drawn: Vec<(f32, f32)>,
     /// Base direction (true for RTL) of the field that runs off the end of the
     /// row, for the row it wraps into. `None` when the row ends on a barrier.
     pub continues: Option<bool>,
@@ -88,12 +128,24 @@ impl RowLayout {
         self.visual_cells.get(col).copied().unwrap_or(col)
     }
 
-    /// Where a visual column is drawn: its left edge and width in pixels.
+    /// The part of the row that belongs to a visual column: its left edge and
+    /// width in pixels. Columns leave no holes, so the one at the end of a
+    /// stretch of Arabic also has the room the words did not use.
     pub fn span(&self, col: usize, cell_w: f32) -> (f32, f32) {
         match self.edges.get(col..col + 2) {
             Some(e) => (e[0], (e[1] - e[0]).max(0.0)),
             None => (col as f32 * cell_w, cell_w),
         }
+    }
+
+    /// Where the character of a visual column is drawn: its left edge and width
+    /// in pixels, without the room beside it.
+    ///
+    /// The first two blanks after a stretch follow the text, as the cursor
+    /// does while someone types. Two blanks end a field, so whatever comes
+    /// after them is on the grid.
+    pub fn drawn(&self, col: usize, cell_w: f32) -> (f32, f32) {
+        self.drawn.get(col).copied().unwrap_or((col as f32 * cell_w, cell_w))
     }
 
     /// The visual column drawn at `x` pixels from the left of the row.
@@ -162,6 +214,13 @@ pub fn direction_at_end(text: &str, base: Option<bool>) -> Option<bool> {
         .or_else(|| Some(ParagraphBidiInfo::new(field, auto_base(field)).paragraph_level.is_rtl()))
 }
 
+/// Whether two cells differ in colour the way a line number does from its line.
+/// The one thing about colour that a layout depends on.
+pub(crate) fn told_apart(row: &Row, a: usize, b: usize) -> bool {
+    let look = |cell: usize| (row.cells[cell].fg, row.cells[cell].attrs.contains(Attrs::DIM));
+    look(a) != look(b)
+}
+
 /// Split the field `items[ts..te]` into `(start, end, reorder)` segments,
 /// keeping the parts that are structure rather than text where they were sent.
 ///
@@ -195,15 +254,11 @@ fn structured_fields(
     let digits = |from: usize| items[from..te].iter().take_while(|it| it.ch.is_ascii_digit()).count();
 
     let d = digits(ts);
-    if leads && d > 0 && ts + d + 1 < te && blank(&items[ts + d]) {
-        let look = |i: usize| {
-            let cell = &row.cells[items[i].cell];
-            (cell.fg, cell.attrs.contains(Attrs::DIM))
-        };
-        if look(ts) != look(ts + d + 1) {
-            out.push((ts, ts + d + 1, false));
-            ts += d + 1;
-        }
+    if leads && d > 0 && ts + d + 1 < te && blank(&items[ts + d])
+        && told_apart(row, items[ts].cell, items[ts + d + 1].cell)
+    {
+        out.push((ts, ts + d + 1, false));
+        ts += d + 1;
     }
 
     let d = digits(ts);
@@ -295,6 +350,8 @@ pub struct Layouter {
     /// Scratch reused across rows to keep per-frame allocation down.
     text: String,
     items: Vec<Item>,
+    /// Which of the items is the cursor.
+    caret: Option<usize>,
     buf: Option<rustybuzz::UnicodeBuffer>,
     pre_context: String,
     post_context: String,
@@ -305,6 +362,7 @@ impl Layouter {
         Layouter {
             text: String::new(),
             items: Vec::new(),
+            caret: None,
             buf: Some(rustybuzz::UnicodeBuffer::new()),
             pre_context: String::new(),
             post_context: String::new(),
@@ -359,6 +417,12 @@ impl Layouter {
         // Trailing blanks carry no ink, and feeding them to the UBA lets rule
         // L1 pull them into the reordering. They are painted as background at
         // their own columns instead.
+        self.caret = ctx.caret.filter(|_| bidi_enabled)
+            .and_then(|cell| caret_at(row, cols, cell))
+            .and_then(|cell| self.items.iter().position(|it| it.cell == cell));
+        if let Some(i) = self.caret {
+            self.items[i].ch = CARET;
+        }
         while matches!(self.items.last(), Some(it) if it.ch == ' ' && it.marks.is_empty()) {
             self.items.pop();
         }
@@ -423,6 +487,10 @@ impl Layouter {
                             i = j;
                         } else {
                             i += 1;
+                            // The text ends at the cursor.
+                            if self.caret == Some(i - 1) {
+                                break;
+                            }
                         }
                     }
                     // A lone blank at either edge of a field is its padding
@@ -494,7 +562,8 @@ impl Layouter {
             // --- Bidi within the segment. The base level is a *policy*, not a
             // guess: see BidiMode.
             self.text.clear();
-            for i in s..e {
+            let caret = self.caret.filter(|&i| i + 1 == e);
+            for i in s..caret.unwrap_or(e) {
                 self.items[i].bstart = self.text.len();
                 let it = &self.items[i];
                 self.text.push(it.ch);
@@ -514,6 +583,27 @@ impl Layouter {
                 BidiMode::ForceLtr => Some(Level::ltr()),
                 BidiMode::ForceRtl => Some(Level::rtl()),
             };
+            if let Some(i) = caret {
+                // More of what was typed last. After punctuation that is more
+                // of the Arabic when the sentence goes on, as after a comma,
+                // and otherwise more of the line: a closing quote ends it.
+                let spaced = self.items[i - 1].ch == ' ';
+                let mut typed = self.items[s..i].iter().rev().map(|it| it.ch).filter(|&ch| ch != ' ');
+                let mut last = typed.next();
+                if last == Some('،') || (spaced && matches!(last, Some('.' | ',' | ':' | '!' | '…'))) {
+                    last = typed.next().filter(|&ch| matches!(unicode_bidi::bidi_class(ch), BidiClass::R | BidiClass::AL)).or(last);
+                }
+                let next = match last.map(unicode_bidi::bidi_class) {
+                    Some(BidiClass::R | BidiClass::AL) => '\u{200F}',
+                    Some(BidiClass::EN) => '0',
+                    Some(BidiClass::AN) => '٠',
+                    Some(BidiClass::L) => '\u{200E}',
+                    _ if base.unwrap_or_else(|| ParagraphBidiInfo::new(&self.text, None).paragraph_level).is_rtl() => '\u{200F}',
+                    _ => '\u{200E}',
+                };
+                self.items[i].bstart = self.text.len();
+                self.text.push(next);
+            }
             let info = ParagraphBidiInfo::new(&self.text, base);
             if e == last_end && open_end {
                 out.continues = Some(info.paragraph_level.is_rtl());
@@ -598,8 +688,9 @@ impl Layouter {
                 bold: cell.attrs.contains(Attrs::BOLD),
                 italic: cell.attrs.contains(Attrs::ITALIC),
             };
-            let (slot, font) = fonts.pick(it.ch, style);
-            let breaks = it.ch == ' ';
+            let caret = self.caret == Some(i);
+            let (slot, font) = if caret { (Slot::Mono, fonts.face_id(Slot::Mono, style)) } else { fonts.pick(it.ch, style) };
+            let breaks = it.ch == ' ' || caret;
             match groups.last_mut() {
                 Some(g) if g.slot == slot && g.font == font && g.style == style && !breaks => g.items.push(i),
                 _ => groups.push(new_group(slot, font, style, vec![i])),
@@ -858,6 +949,14 @@ impl Layouter {
                     *w += advance / (to - from) as f32;
                 }
             }
+            // Some faces draw the second letter of لا over the first and give it
+            // no width of its own. It still needs a place for the cursor.
+            for n in 1..g.items.len() {
+                if g.widths[n] == 0.0 && !is_bidi_control(self.items[g.items[n]].ch) {
+                    g.widths[n - 1] *= 0.5;
+                    g.widths[n] = g.widths[n - 1];
+                }
+            }
             self.buf = Some(shaped.clear());
         }
 
@@ -903,6 +1002,9 @@ impl Layouter {
                 for &cell in &cells {
                     let col = out.column_of(cell);
                     out.edges[col] = col as f32 * cell_w + shift;
+                    if let Some(slot) = out.drawn.get_mut(col) {
+                        *slot = (out.edges[col], cell_w);
+                    }
                 }
                 if closing == g.items.len() {
                     (closed, freed) = (from - 1, shift);
@@ -977,7 +1079,11 @@ impl Layouter {
         let spaces = groups.iter().filter(|g| self.is_space(g)).count() as f32;
         let before = if start > 0 && blank(start - 1) { 1.0 } else { 0.0 };
         let after = if end < cols && blank(end) { 1.0 } else { 0.0 };
-        let ends_line = (end..cols).all(blank);
+        // Two blanks end a field, and so does the end of the row.
+        let ends_field = end < cols && (end..cols.min(end + 2)).all(blank);
+
+        // The text stays beside the cursor on its left.
+        let typing = start > 0 && self.caret.is_some_and(|i| self.items[i].cell == out.cell_at(start - 1));
 
         let slack = right - left - spaces * cell_w - ink;
         let mut shift = 0.0;
@@ -986,11 +1092,11 @@ impl Layouter {
             let shares = spaces + before + after;
             let share = (slack / shares.max(1.0)).min((MAX_GAP - 1.0) * cell_w);
             // What is left goes where it shows least: after the end of the
-            // line, or else into a blank or the margin, or else to both sides.
+            // field, or else into a blank or the margin, or else to both sides.
             let rest = slack - share * shares;
             let (takes_left, takes_right) = (before > 0.0 || (start == 0 && after == 0.0), after > 0.0);
             let rest_left = match (takes_left, takes_right) {
-                _ if ends_line && end < cols => 0.0,
+                _ if ends_field || typing => 0.0,
                 _ if pulls => rest,
                 (true, false) => rest,
                 (false, true) => 0.0,
@@ -1009,7 +1115,8 @@ impl Layouter {
             let used = if give > 0.0 { (-slack / give).min(1.0) } else { 0.0 };
             k = ((right - left - spaces * cell_w + give * used) / natural).min(tall);
             gap = cell_w * (1.0 - used * (1.0 - MIN_GAP));
-            x = left - before * used * OVERHANG * cell_w;
+            // Letters reach into the blanks beside them, but not over the cursor.
+            x = if typing && after > 0.0 { left } else { left - before * used * OVERHANG * cell_w };
         }
         // Quantised so a row of condensed words shares cached glyphs. Narrowing
         // is shared between size and width, as far as the row's height allows.
@@ -1018,6 +1125,7 @@ impl Layouter {
 
         if out.edges.is_empty() {
             out.edges = (0..=cols).map(|c| c as f32 * cell_w).collect();
+            out.drawn = (0..cols).map(|c| (c as f32 * cell_w, cell_w)).collect();
         }
         if shift > 0.0 {
             out.edges[start] = left + shift;
@@ -1039,7 +1147,18 @@ impl Layouter {
                 if col > start && col < end {
                     out.edges[col] = x.clamp(left, right);
                 }
-                x += if space { gap } else { g.widths.get(n).copied().unwrap_or(0.0) * k };
+                let width = if space { gap } else { g.widths.get(n).copied().unwrap_or(0.0) * k };
+                if let Some(slot) = out.drawn.get_mut(col) {
+                    *slot = (x, width);
+                }
+                x += width;
+            }
+        }
+        // The blanks someone typing would be on stay with the text.
+        if ends_field && x < right {
+            out.drawn[end] = (x, cell_w);
+            if let Some(next) = out.drawn.get_mut(end + 1) {
+                *next = (x + gap, cell_w);
             }
         }
         shift

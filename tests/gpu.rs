@@ -63,11 +63,19 @@ fn check_gpu_frame(family: Option<&str>) {
     let tabs = alef_term::render::TabBar { titles: &titles, active: 1 };
     for palette in [Palette::dark(), Palette::light()] {
         term.set_palette(palette);
-        for opts in [
-            DrawOpts::default(),
-            DrawOpts { commands: Some(&commands), notice: Some("Settings reloaded"), ..DrawOpts::default() },
-            DrawOpts { tabs: Some(tabs), ..DrawOpts::default() },
+        let end = (term.grid.screen.cursor.row, term.grid.screen.cursor.col);
+        // Last, the cursor over parts of joined and marked letters.
+        for (opts, at) in [
+            (DrawOpts::default(), end),
+            (DrawOpts { commands: Some(&commands), notice: Some("Settings reloaded"), ..DrawOpts::default() }, end),
+            (DrawOpts { tabs: Some(tabs), ..DrawOpts::default() }, end),
+            (DrawOpts::default(), (0, 0)),
+            (DrawOpts::default(), (0, 8)),
+            (DrawOpts::default(), (2, 7)),
+            (DrawOpts::default(), (2, 8)),
+            (DrawOpts::default(), end),
         ] {
+            (term.grid.screen.cursor.row, term.grid.screen.cursor.col) = at;
             let mut cpu = vec![0u32; w * h];
             let mut canvas = Canvas { buf: &mut cpu, width: w, height: h };
             draw(&mut canvas, &term, &mut fonts, &mut renderer, &opts);

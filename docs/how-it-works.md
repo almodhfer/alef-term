@@ -50,9 +50,21 @@ true, and copying text gives back what the program actually emitted.
    drawn against the word it follows.
 
 Within such a stretch a column is as wide as the letter drawn in it.
-Backgrounds, underlines, the selection, the cursor and mouse hit-testing all
-follow the letters, by asking the layout where a column is rather than
-multiplying by the cell width.
+Underlines, the selection and the cursor follow the letters, by asking the
+layout where a column is rather than multiplying. The room a stretch does not
+use still belongs to its outermost columns, so a click there finds the text and
+a coloured panel keeps its edges. The first two blanks after the text follow it
+too; from the third on, where a new field would start, columns are exactly on
+the grid.
+
+**The cursor goes where the next letter will appear.** At the end of an Arabic
+sentence that is on its left, though the blank it stands on comes after the
+text in the grid. So while the cursor is at the end of a text with Arabic in it,
+the layout gives it a cell of its own among the letters, on the side the text is
+growing: left of an Arabic word, and still left after a space, but right of a
+number or a Latin word. The letters move over by that one cell and go back when
+the cursor leaves. A cursor that a program paints itself, with the terminal's
+hidden, is found by its lone coloured blank and placed the same way.
 
 **Pre-shaped Arabic is undone on the way in.** Editors that predate shaping
 terminals convert Arabic to Arabic Presentation Forms before writing it out —

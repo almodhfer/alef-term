@@ -743,6 +743,14 @@ impl Target for Gpu {
     }
 
     fn glyph(&mut self, g: &RasterGlyph, ox: i32, oy: i32, fg: Rgb) {
+        self.glyph_within(g, ox, oy, fg, i32::MIN..i32::MAX);
+    }
+
+    fn glyph_within(&mut self, g: &RasterGlyph, ox: i32, oy: i32, fg: Rgb, within: std::ops::Range<i32>) {
+        let (width, from, to) = crate::render::within_glyph(g, ox, &within);
+        if from >= to {
+            return;
+        }
         if ox >= self.width as i32 || oy >= self.height as i32 || ox < i16::MIN as i32 || oy < i16::MIN as i32 {
             return;
         }
@@ -763,9 +771,15 @@ impl Target for Gpu {
                 *used = self.frame;
             }
         }
+        let mut uv = loc.uv;
+        if from > 0 || to < width {
+            let step = (loc.uv[2] - loc.uv[0]) / width as f32;
+            (uv[0], uv[2]) = (loc.uv[0] + step * from as f32, loc.uv[0] + step * to as f32);
+        }
+        let left = ox.saturating_add(from as i32).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
         self.push(Some(loc.key), Instance {
-            rect: [ox as i16, oy as i16, g.width.min(i16::MAX as u32) as i16, g.height.min(i16::MAX as u32) as i16],
-            uv: loc.uv,
+            rect: [left, oy as i16, (to - from).min(i16::MAX as usize) as i16, g.height.min(i16::MAX as u32) as i16],
+            uv,
             color: rgba(fg),
             kind: if g.color { KIND_PREMUL } else { KIND_MASK },
         });

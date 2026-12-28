@@ -178,8 +178,19 @@ pub trait Target {
     /// Draw a rasterised glyph with its top-left at (`ox`, `oy`). `fg` tints
     /// a coverage mask and is ignored for colour glyphs.
     fn glyph(&mut self, g: &RasterGlyph, ox: i32, oy: i32, fg: Rgb);
+    /// Draw only the part of a glyph between the pixel columns in `within`.
+    fn glyph_within(&mut self, g: &RasterGlyph, ox: i32, oy: i32, fg: Rgb, within: std::ops::Range<i32>) {
+        let _ = within;
+        self.glyph(g, ox, oy, fg);
+    }
     /// Draw a straight-alpha RGBA image with its top-left at (`ox`, `oy`).
     fn image(&mut self, img: &crate::sixel::Image, ox: i32, oy: i32);
+}
+
+/// The width of a glyph drawn at `ox`, and which of its columns lie `within`.
+pub(crate) fn within_glyph(g: &RasterGlyph, ox: i32, within: &std::ops::Range<i32>) -> (usize, usize, usize) {
+    let column = |x: i32| x.saturating_sub(ox).clamp(0, g.width as i32) as usize;
+    (g.width as usize, column(within.start), column(within.end))
 }
 
 /// A software framebuffer of packed 0x00RRGGBB pixels.
@@ -208,6 +219,20 @@ impl<'a> Target for Canvas<'a> {
             self.blit_color(&g.data, g.width as usize, g.height as usize, ox, oy);
         } else {
             self.blit_mask(&g.data, g.width as usize, g.height as usize, ox, oy, fg);
+        }
+    }
+
+    fn glyph_within(&mut self, g: &RasterGlyph, ox: i32, oy: i32, fg: Rgb, within: std::ops::Range<i32>) {
+        let (width, from, to) = within_glyph(g, ox, &within);
+        if from >= to {
+            return;
+        }
+        let bytes = if g.color { 4 } else { 1 };
+        let part: Vec<u8> = g.data.chunks_exact(width * bytes).flat_map(|row| &row[from * bytes..to * bytes]).copied().collect();
+        if g.color {
+            self.blit_color(&part, to - from, g.height as usize, ox + from as i32, oy);
+        } else {
+            self.blit_mask(&part, to - from, g.height as usize, ox + from as i32, oy, fg);
         }
     }
 
@@ -345,13 +370,15 @@ impl<'a> Canvas<'a> {
 }
 
 /// Hash of everything about a row that affects its layout — deliberately not
-/// its colours, which are looked up per cell at blit time.
+/// its colours, which are looked up per cell at blit time, except where they
+/// set a number apart from the text after it.
 fn layout_key(
     row: &crate::grid::Row,
     cols: usize,
     pre: &str,
     post: &str,
     base: Option<bool>,
+    caret: Option<usize>,
     mode: crate::term::BidiMode,
     bidi_on: bool,
     generation: u64,
@@ -362,10 +389,19 @@ fn layout_key(
     pre.hash(&mut h);
     post.hash(&mut h);
     base.hash(&mut h);
+    caret.hash(&mut h);
     (mode as u8).hash(&mut h);
     bidi_on.hash(&mut h);
     generation.hash(&mut h);
-    for cell in row.cells.iter().take(cols) {
+    let mut number = None;
+    for (i, cell) in row.cells.iter().take(cols).enumerate() {
+        if cell.ch.is_ascii_digit() {
+            number.get_or_insert(i);
+        } else if let Some(start) = number.take() {
+            if cell.ch == ' ' && i + 1 < cols.min(row.cells.len()) {
+                crate::layout::told_apart(row, start, i + 1).hash(&mut h);
+            }
+        }
         cell.ch.hash(&mut h);
         cell.marks().hash(&mut h);
         // Only the attributes that pick a font, or a cell's width, matter.
@@ -462,6 +498,10 @@ impl Renderer {
         let top = term.grid.viewport_top();
         let mut highlights = vec![None; cols];
         let mut colours = Vec::with_capacity(cols);
+        // The background the program asked for, and whether a highlight or the
+        // selection covers it.
+        let mut surfaces: Vec<(Rgb, bool)> = Vec::with_capacity(cols);
+        let mut own_cursors: Vec<(usize, Rgb)> = Vec::new();
         let blank = crate::grid::Cell::default();
         // Direction of the sentence running into the next row, when one does.
         let mut continues = direction_above(&term.grid, top + first, cols);
@@ -490,8 +530,17 @@ impl Renderer {
                 String::new()
             };
             let base = continues.take();
+            // Not whether the cursor shows right now: a row must not move as
+            // it blinks.
+            let caret = if !term.modes.contains(crate::term::Modes::CURSOR_VISIBLE) {
+                painted_cursor(row, cols)
+            } else if term.grid.view_offset == 0 && ri == term.grid.screen.cursor.row as isize {
+                crate::layout::caret_at(row, cols, term.grid.screen.cursor.col)
+            } else {
+                None
+            };
             let key =
-                layout_key(row, cols, &pre, &post, base, term.bidi_mode, bidi_on, fonts.generation());
+                layout_key(row, cols, &pre, &post, base, caret, term.bidi_mode, bidi_on, fonts.generation());
             self.live.push(key);
             if !self.cache.contains_key(&key) {
                 let fresh = self.layouter.layout_row_ctx(
@@ -500,7 +549,7 @@ impl Renderer {
                     fonts,
                     term.bidi_mode,
                     bidi_on,
-                    crate::layout::RowContext { pre: &pre, post: &post, base },
+                    crate::layout::RowContext { pre: &pre, post: &post, base, caret },
                 );
                 self.cache.insert(key, fresh);
             }
@@ -524,6 +573,7 @@ impl Renderer {
                 }
             }
             colours.clear();
+            surfaces.clear();
             // Scrollback rows end with their text, but a selection still covers
             // the blanks after it.
             colours.extend((0..cols).map(|cell_idx| {
@@ -542,15 +592,18 @@ impl Renderer {
                 if cell.attrs.contains(Attrs::DIM) {
                     fg = fg.dimmed(bg);
                 }
+                surfaces.push((bg, false));
                 let selected = ri >= 0
                     && abs >= 0
                     && selection.map_or(false, |s| s.contains(abs as usize, cell_idx));
                 if selected {
                     bg = palette.selection_bg;
                     fg = palette.selection_fg.unwrap_or_else(|| palette.highlight_fg(fg, bg));
+                    surfaces[cell_idx].1 = true;
                 } else if let Some(highlight) = highlights[cell_idx] {
                     bg = highlight;
                     fg = palette.highlight_fg(fg, bg);
+                    surfaces[cell_idx].1 = true;
                 } else if self.minimum_contrast > 1.0
                     && !concealed
                     && !cell.attrs.contains(Attrs::HIDDEN)
@@ -567,12 +620,52 @@ impl Renderer {
             }));
 
             // --- backgrounds, in visual column order ---
+            // A program's own colours fill whole columns, so that its panels
+            // keep their edges. A single column in a colour of its own is a
+            // cursor the program draws itself, and is placed like ours.
+            let surface = |col: Option<usize>| {
+                col.and_then(|c| layout.visual_cells.get(c)).and_then(|&cell| surfaces.get(cell)).map_or(def_bg, |s| s.0)
+            };
+            own_cursors.clear();
             for (col, &cell_idx) in layout.visual_cells.iter().enumerate() {
-                let Some(&(_, bg)) = colours.get(cell_idx) else { continue };
+                let mut bg = surface(Some(col));
+                let (x, w) = layout.span(col, cell_w);
+                // Nothing shows from under a highlight as wide as its column.
+                let covered = surfaces.get(cell_idx).is_some_and(|s| s.1) && layout.drawn(col, cell_w) == (x, w);
+                if bg == def_bg || covered {
+                    continue;
+                }
+                if cursor_span(layout, col, cell_w) != (x, w) {
+                    let (before, after) = (surface(col.checked_sub(1)), surface(Some(col + 1)));
+                    if bg != before && bg != after {
+                        own_cursors.push((col, bg));
+                        // It leaves behind the panel it stands on.
+                        bg = if before != def_bg { before } else { after };
+                    }
+                }
                 if bg != def_bg {
-                    let (x, w) = layout.span(col, cell_w);
                     canvas.fill_rect(self.pad_x + x, y, w, cell_h, bg);
                 }
+            }
+            for &(col, bg) in &own_cursors {
+                let (x, w) = cursor_span(layout, col, cell_w);
+                canvas.fill_rect(self.pad_x + x, y, w, cell_h, bg);
+            }
+
+            // Highlights and lines follow the letters. They run on to the next
+            // column when it has the same, across any room between the two.
+            let reach = |col: usize, same: &dyn Fn(usize) -> bool| {
+                let (x, w) = layout.drawn(col, cell_w);
+                match layout.visual_cells.get(col + 1) {
+                    Some(&next) if same(next) => (x, layout.drawn(col + 1, cell_w).0 - x),
+                    _ => (x, w),
+                }
+            };
+            for (col, &cell_idx) in layout.visual_cells.iter().enumerate() {
+                let lit = |cell: usize| surfaces.get(cell).filter(|s| s.1).map(|_| colours[cell].1);
+                let Some(bg) = lit(cell_idx) else { continue };
+                let (x, w) = reach(col, &|next| lit(next) == Some(bg));
+                canvas.fill_rect(self.pad_x + x, y, w, cell_h, bg);
             }
 
             // --- procedural box drawing, per visual column ---
@@ -616,25 +709,31 @@ impl Renderer {
             let hover = opts.hover_link.filter(|h| abs >= 0 && h.line == abs as usize);
             // The underline being drawn: its style, colour, and extent so far.
             let mut line: Option<(Attrs, Rgb, f32, f32)> = None;
+            let mut underlined = None;
             let bottom = y + cell_h;
             for (col, &cell_idx) in layout.visual_cells.iter().enumerate() {
                 let Some(cell) = row.cells.get(cell_idx).filter(|c| !c.attrs.contains(Attrs::HIDDEN)) else { continue };
-                let (x, w) = layout.span(col, cell_w);
-                let x = self.pad_x + x;
-                if hover.is_some_and(|h| cell_idx >= h.start && cell_idx < h.end) {
-                    canvas.fill_rect(x, y + baseline + 2.0, w, 1.0, palette.cursor);
+                let hovered = |cell: usize| hover.is_some_and(|h| cell >= h.start && cell < h.end);
+                if hovered(cell_idx) {
+                    let (x, w) = reach(col, &hovered);
+                    canvas.fill_rect(self.pad_x + x, y + baseline + 2.0, w, 1.0, palette.cursor);
                 }
                 let fg = colours[cell_idx].0;
                 if cell.attrs.contains(Attrs::STRIKEOUT) {
-                    canvas.fill_rect(x, y + baseline - cell_h * 0.25, w, 1.0, fg);
+                    let struck = |c: usize| row.cells.get(c).is_some_and(|c| c.attrs.contains(Attrs::STRIKEOUT));
+                    let (x, w) = reach(col, &struck);
+                    canvas.fill_rect(self.pad_x + x, y + baseline - cell_h * 0.25, w, 1.0, fg);
                 }
                 if !cell.attrs.contains(Attrs::UNDERLINE) {
                     continue;
                 }
                 let style = cell.attrs & (Attrs::UNDERLINE | Attrs::UNDERLINE_STYLES);
                 let colour = cell.underline_color().map_or(fg, |c| palette.resolve(c, true));
+                let (x, w) = layout.drawn(col, cell_w);
+                let x = self.pad_x + x;
+                let follows = underlined.replace(col).is_some_and(|last| last + 1 == col);
                 match &mut line {
-                    Some((s, c, _, end)) if *s == style && *c == colour && (*end - x).abs() < 0.01 => *end = x + w,
+                    Some((s, c, _, end)) if *s == style && *c == colour && follows => *end = x + w,
                     _ => {
                         if let Some(done) = line.replace((style, colour, x, x + w)) {
                             draw_underline(canvas, fonts, done, y + baseline + 2.0, bottom);
@@ -782,10 +881,8 @@ impl Renderer {
                 };
                 let col = layout.column_of(cur.col.min(cols.saturating_sub(1)));
                 let cursor_rtl = layout.is_rtl(cur.col);
-                let (x, w) = layout.span(col, cell_w);
-                // On a letter as thin as alef it still has to be easy to see.
-                let cur_w = w.max(cell_w * 0.5);
-                let x = self.pad_x + x - (cur_w - w) * 0.5;
+                let (x, cur_w) = cursor_span(layout, col, cell_w);
+                let x = self.pad_x + x;
                 let y = grid_top + (cur.row as f32 + frac) * cell_h;
                 let shape = match term.cursor_style.blink {
                     // An application that set a style gets its shape.
@@ -802,15 +899,21 @@ impl Renderer {
                     canvas.fill_rect(x, y + cell_h - 2.0, cur_w, 2.0, palette.cursor);
                 } else if shape == CursorShape::Bar {
                     // On the leading edge: the side the next character lands on.
-                    let bx = if cursor_rtl { x + cur_w - 2.0 } else { x };
-                    canvas.fill_rect(bx, y, 2.0, cell_h, palette.cursor);
+                    let thick = (cell_w * 0.15).round().max(2.0);
+                    let bx = if cursor_rtl { x + cur_w - thick } else { x };
+                    canvas.fill_rect(bx, y, thick, cell_h, palette.cursor);
                 } else {
                     canvas.fill_rect(x, y, cur_w, cell_h, palette.cursor);
-                    // Re-draw the glyph(s) of that cell in the background
-                    // colour so the character stays legible under the block.
+                    // Re-draw the ink under the block in the background colour
+                    // so the character stays legible. Joined letters do not
+                    // keep to their cells: لا is one glyph for two of them.
                     let row = term.grid.viewport_row(cur.row);
-                    let glyphs: Vec<_> =
-                        layout.glyphs.iter().filter(|g| g.cell == cur.col).copied().collect();
+                    let hidden = |cell: usize| row.cells.get(cell).is_some_and(|c| c.attrs.contains(Attrs::HIDDEN));
+                    let under = x.round() as i32..(x + cur_w).round() as i32;
+                    let near = x - self.pad_x - 4.0 * cell_w..x - self.pad_x + cur_w + 4.0 * cell_w;
+                    let glyphs: Vec<_> = layout.glyphs.iter()
+                        .filter(|g| g.cell == cur.col || (near.contains(&g.x) && !hidden(g.cell)))
+                        .copied().collect();
                     for g in glyphs {
                         let gy = y + baseline - g.y;
                         let gx = self.pad_x + g.x;
@@ -818,21 +921,41 @@ impl Renderer {
                             let ox = gx.floor() as i32 + raster.left;
                             let oy = gy.floor() as i32 - raster.top;
                             if !raster.color {
-                                canvas.glyph(raster, ox, oy, palette.highlight_fg(def_bg, palette.cursor));
+                                canvas.glyph_within(raster, ox, oy, palette.highlight_fg(def_bg, palette.cursor), under.clone());
                             }
                         }
                     }
-                    let _ = row;
                 }
                 // A thin marker on the leading edge shows the writing direction
-                // the cursor will advance in — invaluable in mixed text.
-                if layout.rtl {
+                // the cursor will advance in — invaluable in mixed text. A bar
+                // shows it by the side of its cell it is on.
+                if layout.rtl && !(opts.focused && shape == CursorShape::Bar) {
                     let edge = if cursor_rtl { x } else { x + cur_w - 2.0 };
                     canvas.fill_rect(edge, y, 2.0, cell_h * 0.35, palette.selection_bg);
                 }
             }
         }
     }
+}
+
+/// Where someone is typing Arabic at a cursor the program draws itself, with
+/// the terminal's hidden: a single blank in colours of its own.
+fn painted_cursor(row: &crate::grid::Row, cols: usize) -> Option<usize> {
+    let look = |cell: &crate::grid::Cell| (cell.bg, cell.attrs.contains(Attrs::INVERSE));
+    let plain = (Color::Default, false);
+    (1..row.cells.len().min(cols)).filter(|&i| {
+        let this = look(&row.cells[i]);
+        this != plain && row.cells[i].ch == ' ' && look(&row.cells[i - 1]) != this
+            && row.cells.get(i + 1).map_or(plain, look) != this
+    }).find_map(|i| crate::layout::caret_at(row, cols, i))
+}
+
+/// Left edge and width of the cursor on a visual column. On a letter as thin
+/// as alef it still has to be easy to see.
+fn cursor_span(layout: &RowLayout, col: usize, cell_w: f32) -> (f32, f32) {
+    let (x, w) = layout.drawn(col, cell_w);
+    let shown = w.max(cell_w * 0.5);
+    (x - (shown - w) * 0.5, shown)
 }
 
 /// The picker's key hint.

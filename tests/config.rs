@@ -30,7 +30,8 @@ fn the_example_file_parses_and_applies() {
     let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/config.example.toml")).unwrap();
     let cfg = apply(&text).unwrap();
     assert_eq!(cfg.cols, 96);
-    assert_eq!(cfg.cursor_shape, CursorShape::Block);
+    assert_eq!(cfg.cursor_shape, CursorShape::Bar);
+    assert_eq!(Config::default().cursor_shape, CursorShape::Bar);
 }
 
 #[test]
