@@ -75,7 +75,10 @@ jobs:
       - run: cargo install --locked cargo-generate-rpm
       - name: Package
         run: |
-          command -v zstd || { sudo apt-get update && sudo apt-get install -y --no-install-recommends zstd; }
+          command -v zstd >/dev/null && command -v dpkg-shlibdeps >/dev/null || {
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends dpkg-dev zstd
+          }
           cargo deb --no-build
           cargo generate-rpm
           sh scripts/package-arch.sh

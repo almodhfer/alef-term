@@ -2,6 +2,7 @@
 # Build an Arch Linux package (alef-term-<version>-1-<arch>.pkg.tar.zst) from
 # the release binary and the icons rendered by scripts/stage-linux.sh.
 set -eu
+umask 022
 cd "$(dirname "$0")/.."
 
 arch=$(uname -m)
@@ -44,6 +45,12 @@ arch = $arch
 license = MIT
 depend = glibc
 depend = gcc-libs
+depend = libx11
+depend = libxcursor
+depend = libxi
+depend = libxkbcommon-x11
+depend = wayland
+depend = ttf-dejavu
 EOF
 
 # pacman does not require .MTREE, but makepkg packages carry one and

@@ -42,8 +42,9 @@ png = "0.18"
 [package.metadata.deb]
 maintainer = "Mokhtar Madhfar <mokhtarmodhfer@gmail.com>"
 copyright = "2026, Mokhtar Madhfar"
-# From ldd: the binary links only these shared libraries (libm is in libc6).
-depends = "libc6, libgcc-s1"
+# winit loads the X11 and Wayland libraries at runtime (dlopen), so they do
+# not appear in ldd; $auto also sets the minimum glibc version.
+depends = "$auto, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon-x11-0, libwayland-client0"
 recommends = "fonts-noto-core, fonts-dejavu-core"
 extended-description = "An Arabic-first terminal emulator with full bidi text and contextual Arabic shaping, drawn on the GPU."
 section = "x11/terminals"
@@ -68,6 +69,18 @@ assets = [
     { source = "target/linux/icons/*/apps/alef-term.png", dest = "/usr/share/icons/hicolor/", mode = "644" },
     { source = "README.md", dest = "/usr/share/doc/alef-term/README.md", mode = "644", doc = true },
 ]
+
+# winit loads the X11 and Wayland libraries at runtime (dlopen), so they do
+# not appear in ldd. Fonts are here so the terminal has something to draw with.
+[package.metadata.generate-rpm.requires]
+"libX11" = "*"
+"libX11-xcb" = "*"
+"libXcursor" = "*"
+"libXi" = "*"
+"libxkbcommon-x11" = "*"
+"libwayland-client" = "*"
+"dejavu-sans-mono-fonts" = "*"
+"google-noto-naskh-arabic-fonts" = "*"
 
 [profile.release]
 opt-level = 3

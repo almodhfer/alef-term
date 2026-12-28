@@ -61,7 +61,7 @@ the [releases page](https://github.com/almodhfer/alef-term/releases).
 Debian or Ubuntu (`amd64` or `arm64`):
 
 ```sh
-sudo apt install ./alef-term_<version>_amd64.deb   # _arm64.deb on aarch64
+sudo apt install ./alef-term_<version>-1_amd64.deb   # -1_arm64.deb on aarch64
 ```
 
 Fedora or RHEL (`x86_64` or `aarch64`):
