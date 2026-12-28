@@ -39,6 +39,36 @@ softbuffer = "0.4"
 winit = "0.30.13"
 png = "0.18"
 
+[package.metadata.deb]
+maintainer = "Mokhtar Madhfar <mokhtarmodhfer@gmail.com>"
+copyright = "2026, Mokhtar Madhfar"
+# From ldd: the binary links only these shared libraries (libm is in libc6).
+depends = "libc6, libgcc-s1"
+recommends = "fonts-noto-core, fonts-dejavu-core"
+extended-description = "An Arabic-first terminal emulator with full bidi text and contextual Arabic shaping, drawn on the GPU."
+section = "x11/terminals"
+priority = "optional"
+assets = [
+    ["target/release/alef-term", "usr/bin/", "755"],
+    ["packaging/alef-term.desktop", "usr/share/applications/", "644"],
+    ["target/linux/icons/48x48/apps/alef-term.png", "usr/share/icons/hicolor/48x48/apps/", "644"],
+    ["target/linux/icons/128x128/apps/alef-term.png", "usr/share/icons/hicolor/128x128/apps/", "644"],
+    ["target/linux/icons/256x256/apps/alef-term.png", "usr/share/icons/hicolor/256x256/apps/", "644"],
+    ["target/linux/icons/512x512/apps/alef-term.png", "usr/share/icons/hicolor/512x512/apps/", "644"],
+    ["README.md", "usr/share/doc/alef-term/README.md", "644"],
+]
+
+[package.metadata.generate-rpm]
+license = "MIT"
+vendor = "Mokhtar Madhfar"
+release = "1"
+assets = [
+    { source = "target/release/alef-term", dest = "/usr/bin/alef-term", mode = "755" },
+    { source = "packaging/alef-term.desktop", dest = "/usr/share/applications/alef-term.desktop", mode = "644" },
+    { source = "target/linux/icons/*/apps/alef-term.png", dest = "/usr/share/icons/hicolor/", mode = "644" },
+    { source = "README.md", dest = "/usr/share/doc/alef-term/README.md", mode = "644", doc = true },
+]
+
 [profile.release]
 opt-level = 3
 lto = "thin"

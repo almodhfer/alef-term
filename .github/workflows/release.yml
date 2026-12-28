@@ -45,6 +45,7 @@ jobs:
           mkdir -p "$dir/icons"
           cp target/release/alef-term LICENSE README.md "$dir/"
           cp scripts/install-linux.sh "$dir/install.sh"
+          cp packaging/alef-term.desktop "$dir/alef-term.desktop"
           chmod +x "$dir/install.sh"
           for s in 48 128 256 512; do
             ./target/release/examples/icon "$dir/icons/$s.png" $s
@@ -55,8 +56,38 @@ jobs:
           name: linux
           path: alef-term-*.tar.gz
 
+  linux-packages:
+    # Native builds on both architectures: GitHub's ARM64 runners are free for
+    # public repositories, so no cross-compiling or QEMU is needed.
+    strategy:
+      matrix:
+        runner: [ubuntu-22.04, ubuntu-22.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - run: sh scripts/stage-linux.sh
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb
+      - run: cargo install --locked cargo-generate-rpm
+      - name: Package
+        run: |
+          command -v zstd || { sudo apt-get update && sudo apt-get install -y --no-install-recommends zstd; }
+          cargo deb --no-build
+          cargo generate-rpm
+          sh scripts/package-arch.sh
+          mkdir dist
+          cp target/debian/*.deb target/generate-rpm/*.rpm target/linux/*.pkg.tar.zst dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-${{ matrix.runner }}
+          path: dist/*
+
   release:
-    needs: [macos, linux]
+    needs: [macos, linux, linux-packages]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -68,6 +99,9 @@ jobs:
           files: |
             Alef-*.zip
             alef-term-*.tar.gz
+            alef-term_*.deb
+            alef-term-*.rpm
+            alef-term-*.pkg.tar.zst
 
   # Point the Homebrew cask at the new release. Needs the TAP_TOKEN secret: a
   # token that can write to almodhfer/homebrew-tap.

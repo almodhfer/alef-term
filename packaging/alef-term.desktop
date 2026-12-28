@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Alef
+Name[ar]=ألف
+GenericName=Terminal
+Comment=An Arabic-first terminal
+Exec=alef-term
+Icon=alef-term
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=shell;terminal;console;arabic;rtl;
+StartupWMClass=alef-term
