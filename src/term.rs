@@ -33,7 +33,7 @@ impl Placed {
     }
 
     /// Rows it reaches down, for cells `cell_h` pixels tall.
-    fn rows(&self, cell_h: f32) -> u64 {
+    pub(crate) fn rows(&self, cell_h: f32) -> u64 {
         ((self.image.height as f32 / cell_h).ceil() as u64).max(1)
     }
 }
