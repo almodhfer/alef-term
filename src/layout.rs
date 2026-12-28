@@ -78,7 +78,11 @@ pub fn caret_at(row: &Row, cols: usize, cell: usize) -> Option<usize> {
     let blank = |i: usize| {
         cells.get(i).is_none_or(|c| c.ch == ' ' && c.marks().is_empty() && !c.attrs.contains(Attrs::WIDE_SPACER))
     };
-    let barrier = |i: usize| cells.get(i).is_some_and(|c| crate::boxdraw::is_procedural(c.ch) || c.ch == '\t');
+    let barrier = |i: usize| {
+        cells.get(i).is_some_and(|c| {
+            crate::boxdraw::is_procedural(c.ch) || c.ch == '\t' || c.attrs.contains(Attrs::PROMPT)
+        })
+    };
     if cell >= cells.len() || !blank(cell) || !(blank(cell + 1) || barrier(cell + 1)) {
         return None;
     }
@@ -221,7 +225,20 @@ pub(crate) fn told_apart(row: &Row, a: usize, b: usize) -> bool {
     look(a) != look(b)
 }
 
-/// Split the field `items[ts..te]` into `(start, end, reorder)` segments,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SegMode {
+    /// Strictly logical order (box-drawing, >=2 blanks, edge padding, record delimiters).
+    Barrier,
+    /// Isolated UAX #9 HL4 segment with forced LTR base (HL1 = 0), immune to ForceRtl.
+    /// Used for semantic prompt cells (`Attrs::PROMPT`) so Arabic directory names
+    /// inside prompts (`~/مشاريع % `) still join & reorder properly while prompt
+    /// chrome stays pinned LTR on the left.
+    PromptLtr,
+    /// Normal segment: base level determined by `BidiMode` (`Auto` / `ForceLtr` / `ForceRtl`).
+    Normal,
+}
+
+/// Split the field `items[ts..te]` into `(start, end, mode)` segments,
 /// keeping the parts that are structure rather than text where they were sent.
 ///
 /// Two shapes are recognised, and only in a field that holds right-to-left
@@ -237,27 +254,30 @@ pub(crate) fn told_apart(row: &Row, a: usize, b: usize) -> bool {
 ///
 /// An Arabic sentence that merely opens with a number — "3 كتب", "1. أولا" —
 /// matches neither and remains one right-to-left paragraph.
+// Keep out of layout_row_ctx's hot segmentation loop to avoid bloating register pressure on non-RTL rows.
+#[inline(never)]
 fn structured_fields(
     items: &[Item],
     row: &Row,
     mut ts: usize,
     te: usize,
     leads: bool,
-    out: &mut Vec<(usize, usize, bool)>,
+    out: &mut Vec<(usize, usize, SegMode)>,
 ) {
     let blank = |it: &Item| it.ch == ' ' && it.marks.is_empty();
     let rtl = |it: &Item| matches!(unicode_bidi::bidi_class(it.ch), BidiClass::R | BidiClass::AL);
     if !items[ts..te].iter().any(rtl) {
-        out.push((ts, te, true));
+        out.push((ts, te, SegMode::Normal));
         return;
     }
+
     let digits = |from: usize| items[from..te].iter().take_while(|it| it.ch.is_ascii_digit()).count();
 
     let d = digits(ts);
     if leads && d > 0 && ts + d + 1 < te && blank(&items[ts + d])
         && told_apart(row, items[ts].cell, items[ts + d + 1].cell)
     {
-        out.push((ts, ts + d + 1, false));
+        out.push((ts, ts + d + 1, SegMode::Barrier));
         ts += d + 1;
     }
 
@@ -266,7 +286,7 @@ fn structured_fields(
         let delim = items[ts + d].ch;
         let next = &items[ts + d + 1];
         if [',', ';', '|', ':'].contains(&delim) && !next.ch.is_ascii_digit() && !blank(next) {
-            out.push((ts, ts + d + 1, false));
+            out.push((ts, ts + d + 1, SegMode::Barrier));
             ts += d + 1;
             // A colon introduces the rest of the line (`grep -n`); the others
             // separate every field of the record.
@@ -274,9 +294,9 @@ fn structured_fields(
                 for i in ts..te - 1 {
                     if items[i].ch == delim && !blank(&items[i + 1]) {
                         if ts < i {
-                            out.push((ts, i, true));
+                            out.push((ts, i, SegMode::Normal));
                         }
-                        out.push((i, i + 1, false));
+                        out.push((i, i + 1, SegMode::Barrier));
                         ts = i + 1;
                     }
                 }
@@ -284,7 +304,7 @@ fn structured_fields(
         }
     }
     if ts < te {
-        out.push((ts, te, true));
+        out.push((ts, te, SegMode::Normal));
     }
 }
 
@@ -447,11 +467,12 @@ impl Layouter {
         // hard barrier. This is what stops a single Arabic word from dragging
         // a table's column separator — or a whole `ls` column — across the
         // screen, while still letting the text inside each field reorder.
-        let mut segments: Vec<(usize, usize, bool)> = Vec::new(); // (start, end, reorder)
+        let mut segments: Vec<(usize, usize, SegMode)> = Vec::new();
         {
             let n = self.items.len();
             let is_barrier_char =
                 |it: &Item| crate::boxdraw::is_procedural(it.ch) || it.ch == '\t';
+            let is_prompt = |it: &Item| row.cells[it.cell].attrs.contains(Attrs::PROMPT);
             let mut i = 0;
             while i < n {
                 let it = &self.items[i];
@@ -466,13 +487,34 @@ impl Layouter {
                 };
                 if is_barrier_char(it) || blank_run >= 2 {
                     let end = if blank_run >= 2 { i + blank_run } else { i + 1 };
-                    segments.push((i, end, false));
+                    segments.push((i, end, SegMode::Barrier));
                     i = end;
+                } else if is_prompt(it) {
+                    let start = i;
+                    while i < n && is_prompt(&self.items[i]) && !is_barrier_char(&self.items[i]) {
+                        if self.items[i].ch == ' ' && self.items[i].marks.is_empty() {
+                            let mut j = i;
+                            while j < n
+                                && is_prompt(&self.items[j])
+                                && self.items[j].ch == ' '
+                                && self.items[j].marks.is_empty()
+                            {
+                                j += 1;
+                            }
+                            if j - i >= 2 {
+                                break;
+                            }
+                            i = j;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    segments.push((start, i, SegMode::PromptLtr));
                 } else {
                     let start = i;
                     while i < n {
                         let it = &self.items[i];
-                        if is_barrier_char(it) {
+                        if is_barrier_char(it) || is_prompt(it) {
                             break;
                         }
                         if it.ch == ' ' && it.marks.is_empty() {
@@ -506,7 +548,7 @@ impl Layouter {
                         te -= 1;
                     }
                     if start < ts {
-                        segments.push((start, ts, false));
+                        segments.push((start, ts, SegMode::Barrier));
                     }
                     if ts < te {
                         if bidi_enabled && mode == BidiMode::Auto {
@@ -518,11 +560,11 @@ impl Layouter {
                                 .map_or(true, |it| is_barrier_char(it));
                             structured_fields(&self.items, row, ts, te, leads, &mut segments);
                         } else {
-                            segments.push((ts, te, true));
+                            segments.push((ts, te, SegMode::Normal));
                         }
                     }
                     if te < i {
-                        segments.push((te, i, false));
+                        segments.push((te, i, SegMode::Barrier));
                     }
                 }
             }
@@ -538,8 +580,8 @@ impl Layouter {
         // One blank at the end is an ordinary space; more is a barrier.
         let open_end = row.cells.len().min(cols) <= self.items.last().map_or(0, |it| it.cell + it.columns) + 1;
 
-        for (s, e, reorderable) in segments {
-            if !reorderable || !bidi_enabled {
+        for (s, e, seg_mode) in segments {
+            if seg_mode == SegMode::Barrier || !bidi_enabled {
                 // Barrier: strictly logical order, one item per its columns.
                 for i in s..e {
                     let it = &self.items[i];
@@ -575,13 +617,17 @@ impl Layouter {
             // With another at the end of that row, the two separate columns.
             let opens_row = s == 0 || (s == 1 && self.items[0].ch == ' ' && self.items[0].marks.is_empty()
                 && !ctx.pre.ends_with(' '));
-            let base = match mode {
-                BidiMode::Auto => match ctx.base {
-                    Some(rtl) if opens_row => Some(if rtl { Level::rtl() } else { Level::ltr() }),
-                    _ => auto_base(&self.text),
-                },
-                BidiMode::ForceLtr => Some(Level::ltr()),
-                BidiMode::ForceRtl => Some(Level::rtl()),
+            let base = if seg_mode == SegMode::PromptLtr {
+                Some(Level::ltr())
+            } else {
+                match mode {
+                    BidiMode::Auto => match ctx.base {
+                        Some(rtl) if opens_row => Some(if rtl { Level::rtl() } else { Level::ltr() }),
+                        _ => auto_base(&self.text),
+                    },
+                    BidiMode::ForceLtr => Some(Level::ltr()),
+                    BidiMode::ForceRtl => Some(Level::rtl()),
+                }
             };
             if let Some(i) = caret {
                 // More of what was typed last. After punctuation that is more

@@ -404,8 +404,14 @@ fn layout_key(
         }
         cell.ch.hash(&mut h);
         cell.marks().hash(&mut h);
-        // Only the attributes that pick a font, or a cell's width, matter.
-        (cell.attrs & (Attrs::BOLD | Attrs::ITALIC | Attrs::WIDE_LEADING | Attrs::WIDE_SPACER))
+        // Only the attributes that pick a font, a cell's width, or prompt
+        // isolation matter.
+        (cell.attrs
+            & (Attrs::BOLD
+                | Attrs::ITALIC
+                | Attrs::WIDE_LEADING
+                | Attrs::WIDE_SPACER
+                | Attrs::PROMPT))
             .bits()
             .hash(&mut h);
     }
@@ -1196,9 +1202,15 @@ fn direction_above(grid: &crate::grid::Grid, abs: isize, cols: usize) -> Option<
         if last { r.cells.iter().take(cols).last() } else { r.cells.first() }
     }).is_some_and(|c| c.ch == ' ' && !c.attrs.contains(Attrs::WIDE_SPACER));
     (from..abs).filter_map(|line| Some((line, grid.line(line)?))).fold(None, |base: Option<bool>, (line, row)| {
-        let base = base.filter(|_| !(edge_blank(line, false) && edge_blank(line - 1, true)));
-        let text: String = row.cells.iter().take(cols)
-            .filter(|c| !c.attrs.contains(Attrs::WIDE_SPACER))
+        let cells = &row.cells[..row.cells.len().min(cols)];
+        let leading_prompt = cells.iter().take_while(|c| c.attrs.contains(Attrs::PROMPT)).count();
+        let base = if leading_prompt > 0 {
+            None
+        } else {
+            base.filter(|_| !(edge_blank(line, false) && edge_blank(line - 1, true)))
+        };
+        let text: String = cells[leading_prompt..].iter()
+            .filter(|c| !c.attrs.contains(Attrs::WIDE_SPACER) && !c.attrs.contains(Attrs::PROMPT))
             .map(|c| c.ch)
             .collect();
         crate::layout::direction_at_end(&text, base)

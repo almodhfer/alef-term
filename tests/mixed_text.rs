@@ -164,3 +164,39 @@ fn terminal_reset_keeps_the_users_direction_preference() {
     Vt::new().feed(&mut term, b"\x1bc");
     assert_eq!(term.bidi_mode, BidiMode::ForceLtr);
 }
+
+#[test]
+fn osc_133_prompt_isolates_arabic_input_in_auto_and_force_rtl() {
+    let text = "\x1b]133;A\x07(base) user@host ~ % \x1b]133;B\x07بسم الله الرحمن الرحيم my name is Abdulrahman";
+    for mode in [BidiMode::Auto, BidiMode::ForceRtl] {
+        let out = visual(text, mode);
+        assert!(
+            out.starts_with("(base) user@host ~ % "),
+            "{mode:?}: prompt reversed or moved: {out:?}"
+        );
+        let rest = &out["(base) user@host ~ % ".len()..];
+        assert!(
+            rest.starts_with("my name is Abdulrahman "),
+            "{mode:?}: English should sit left of Arabic inside RTL input: {rest:?}"
+        );
+        assert!(rest.contains("ميحرلا نمحرلا هللا مسب"), "{mode:?}: Arabic words missing/reordered: {rest:?}");
+    }
+}
+
+#[test]
+fn osc_133_prompt_with_arabic_directory_keeps_chrome_ltr() {
+    let text = "\x1b]133;A\x07~/مشاريع % \x1b]133;B\x07افتح الملف README ثم احفظ";
+    let out = visual(text, BidiMode::Auto);
+    assert!(out.starts_with("~/عيراشم % "), "prompt chrome broken: {out:?}");
+    let rest = &out["~/عيراشم % ".len()..];
+    assert_eq!(rest, "ظفحا مث README فلملا حتفا");
+    let rtl_out = visual(text, BidiMode::ForceRtl);
+    assert_eq!(rtl_out, out);
+}
+
+#[test]
+fn osc_133_prompt_with_english_command_keeps_command_left() {
+    let text = "\x1b]133;A\x07(base) user@host ~ % \x1b]133;B\x07echo مرحبا بالعالم";
+    let out = visual(text, BidiMode::Auto);
+    assert_eq!(out, "(base) user@host ~ % echo ملاعلاب ابحرم");
+}

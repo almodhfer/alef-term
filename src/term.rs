@@ -143,6 +143,19 @@ pub struct Terminal {
     /// Absolute lines where a shell said a prompt starts (OSC 133 A), oldest
     /// first, for jumping between commands. Read through `prompt_lines`.
     prompts: Vec<u64>,
+    /// Absolute (line, col) where the active OSC 133;A prompt began, and whether
+    /// it is a right prompt (`k=r`). Stamped onto grid cells as `Attrs::PROMPT`
+    /// only when matching `OSC 133;B` arrives, so partial emitters that send `A`
+    /// without `B` never corrupt input.
+    prompt_start: Option<(u64, usize, bool)>,
+    /// True after a valid primary `OSC 133;A .. 133;B` until `133;C`/`D` or
+    /// screen transition. Lets ZLE redraws on `SIGWINCH` / `Ctrl+L` (which emit
+    /// `\r` / `CSI J` + prompt + `133;B` without re-running `precmd`'s `133;A`)
+    /// re-stamp `Attrs::PROMPT`.
+    prompt_active: Option<(u64, usize)>,
+    /// Start of a prompt-phase redraw recorded on `CSI J` (so multi-line prompts
+    /// and `Ctrl+L` screen clears stamp from the first redrawn line).
+    prompt_redraw_start: Option<(u64, usize)>,
     /// The shell's working directory, when it reports it (OSC 7), for
     /// opening new windows in the same place.
     pub cwd: Option<String>,
@@ -195,6 +208,9 @@ impl Terminal {
             cursor_style: CursorStyle::default(),
             bells: 0,
             prompts: Vec::new(),
+            prompt_start: None,
+            prompt_active: None,
+            prompt_redraw_start: None,
             cwd: None,
             bidi_mode: BidiMode::default(),
             title: String::from("alef-term"),
@@ -431,6 +447,9 @@ impl Terminal {
         });
         if let Some(map) = &map {
             self.prompts = self.prompts.iter().filter_map(|&line| map.map(line)).collect();
+            self.prompt_start = None;
+            self.prompt_redraw_start = None;
+            self.prompt_active = self.prompt_active.and_then(|(line, _)| map.map(line).map(|l| (l, 0)));
         }
         let defaults = default_tabs(cols);
         let known = self.tab_stops.len().min(cols);
@@ -532,6 +551,9 @@ impl Terminal {
         let primary = std::mem::replace(&mut self.grid.screen, fresh);
         self.grid.alt = Some(primary);
         self.grid.view_offset = 0;
+        self.prompt_start = None;
+        self.prompt_active = None;
+        self.prompt_redraw_start = None;
     }
 
     fn leave_alt_screen(&mut self) {
@@ -540,6 +562,26 @@ impl Terminal {
             self.images.retain(|p| !p.on_alt);
         }
         self.grid.view_offset = 0;
+        self.prompt_start = None;
+        self.prompt_active = None;
+        self.prompt_redraw_start = None;
+    }
+
+    /// Retroactively mark cells in the half-open span
+    /// `[(start_line, start_col) .. (end_line, end_col))` as prompt chrome.
+    fn stamp_prompt(&mut self, start_line: u64, start_col: usize, end_line: u64, end_col: usize) {
+        let cols = self.grid.cols;
+        for line in start_line..=end_line {
+            let from = if line == start_line { start_col } else { 0 };
+            let to = if line == end_line { end_col } else { cols };
+            let Some(row) = self.grid.line_mut(line) else { continue };
+            let to = to.min(row.cells.len());
+            if from < to {
+                for cell in &mut row.cells[from..to] {
+                    cell.attrs.insert(Attrs::PROMPT);
+                }
+            }
+        }
     }
 
     /// Erase a span of the current row, inheriting the active background.
@@ -1144,14 +1186,65 @@ impl Perform for Terminal {
                 self.cwd = Some(percent_decode(path));
             }
             b"133" => {
-                // Semantic prompt marks. Only A (prompt start) matters here:
-                // it is what "previous command" jumps to.
-                if params.get(1).is_some_and(|p| p.first() == Some(&b'A')) {
-                    let line = self.grid.scrolled + self.grid.screen.cursor.row as u64;
-                    if self.prompts.last() != Some(&line) {
-                        self.prompts.push(line);
+                // Semantic prompt marks (FinalTerm / OSC 133).
+                // A marks prompt start (for jump-to-prompt and retroactive PROMPT
+                // stamping); B stamps `Attrs::PROMPT` across [A..B) so colored
+                // prompts keep the flag across SGR 0 and partial A-only emitters
+                // never poison command input.
+                match params.get(1).copied() {
+                    Some(b"A") => {
+                        let is_rprompt = params[2..].contains(&b"k=r".as_slice());
+                        let secondary_kind = params[2..]
+                            .iter()
+                            .any(|p| matches!(*p, b"k=r" | b"k=c" | b"k=s"));
+                        let line = self.grid.scrolled + self.grid.screen.cursor.row as u64;
+                        if !secondary_kind && self.prompts.last() != Some(&line) {
+                            self.prompts.push(line);
+                        }
+                        self.prune_prompts();
+                        self.prompt_start = Some((line, self.grid.screen.cursor.col, is_rprompt));
+                        self.prompt_redraw_start = None;
                     }
-                    self.prune_prompts();
+                    Some(b"B") => {
+                        let end_line = self.grid.scrolled + self.grid.screen.cursor.row as u64;
+                        let end_col = if self.grid.screen.cursor.pending_wrap {
+                            self.cols()
+                        } else {
+                            self.grid.screen.cursor.col
+                        };
+                        if let Some((start_line, start_col, is_rprompt)) = self.prompt_start.take() {
+                            let valid = end_line >= start_line
+                                && end_line - start_line <= 8
+                                && (end_line > start_line || end_col > start_col);
+                            if valid {
+                                self.stamp_prompt(start_line, start_col, end_line, end_col);
+                                if !is_rprompt {
+                                    self.prompt_active = Some((start_line, start_col));
+                                }
+                                self.damaged = true;
+                            }
+                            self.prompt_redraw_start = None;
+                        } else if self.prompt_active.is_some() {
+                            // ZLE redrew the active prompt (e.g. on SIGWINCH or Ctrl+L)
+                            // without re-running precmd / emitting OSC 133;A.
+                            let (start_line, start_col) =
+                                self.prompt_redraw_start.take().unwrap_or((end_line, 0));
+                            let valid = end_line >= start_line
+                                && end_line - start_line <= 8
+                                && (end_line > start_line || end_col > start_col);
+                            if valid {
+                                self.stamp_prompt(start_line, start_col, end_line, end_col);
+                                self.prompt_active = Some((start_line, start_col));
+                                self.damaged = true;
+                            }
+                        }
+                    }
+                    Some(b"C") | Some(b"D") => {
+                        self.prompt_start = None;
+                        self.prompt_active = None;
+                        self.prompt_redraw_start = None;
+                    }
+                    _ => {}
                 }
             }
             b"110" => {
@@ -1270,6 +1363,12 @@ impl Perform for Terminal {
             'J' => {
                 let (row, col) = (self.grid.screen.cursor.row, self.grid.screen.cursor.col);
                 let (rows, cols) = (self.rows(), self.cols());
+                if self.prompt_active.is_some()
+                    && self.prompt_start.is_none()
+                    && (arg(0) == 2 || (arg(0) == 0 && col == 0))
+                {
+                    self.prompt_redraw_start = Some((self.grid.scrolled + row as u64, col));
+                }
                 if arg(0) == 2 || (arg(0) == 0 && (row, col) == (0, 0)) {
                     // The whole screen is erased, and every picture with any
                     // part of it on the screen.

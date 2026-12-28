@@ -383,3 +383,11 @@ fn the_cursor_changes_nothing_outside_itself() {
         }
     }
 }
+
+#[test]
+fn caret_does_not_jump_into_arabic_prompt_dir() {
+    let term = terminal("\x1b]133;A\x07~/مشاريع % \x1b]133;B\x07");
+    let row = &term.grid.screen.rows[0];
+    let col = term.grid.screen.cursor.col;
+    assert_eq!(caret_at(row, COLS, col), None, "empty input after Arabic prompt dir must not pull caret into prompt");
+}

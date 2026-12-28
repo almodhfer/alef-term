@@ -32,6 +32,10 @@ bitflags::bitflags! {
         const UNDERLINE_DASHED = 1 << 13;
         const UNDERLINE_STYLES = Self::UNDERLINE_DOUBLE.bits() | Self::UNDERLINE_CURLY.bits()
             | Self::UNDERLINE_DOTTED.bits() | Self::UNDERLINE_DASHED.bits();
+        /// Cell written inside a semantic shell prompt (OSC 133;A .. OSC 133;B).
+        /// Treated as an isolated LTR segment (UAX #9 HL4) so prompt chrome neither
+        /// hijacks command direction in Auto mode nor reverses in ForceRtl mode.
+        const PROMPT = 1 << 14;
     }
 }
 
@@ -357,6 +361,23 @@ impl Grid {
             self.scrollback.get(abs)
         } else {
             self.screen.rows.get(abs - sb)
+        }
+    }
+
+    /// The row at an absolute line number (`grid.scrolled + screen row`), if it
+    /// is still in the scrollback or on the live screen.
+    pub fn line_mut(&mut self, abs: u64) -> Option<&mut Row> {
+        let sb = self.scrollback.len() as u64;
+        if abs >= self.scrolled {
+            let row = usize::try_from(abs - self.scrolled).ok()?;
+            self.screen.rows.get_mut(row)
+        } else {
+            let back = self.scrolled - abs;
+            if back > sb {
+                return None;
+            }
+            let idx = usize::try_from(sb - back).ok()?;
+            self.scrollback.get_mut(idx)
         }
     }
 
