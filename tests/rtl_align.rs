@@ -898,3 +898,116 @@ fn multiline_prompt_keeps_indented_arabic_left_while_arabic_list_right_aligns() 
         assert!(!lay4.is_rtl(c), "prefix cell {c} must stay LTR");
     }
 }
+
+#[test]
+fn scroll_invariance_long_prompt_blank_lines_and_wrapped_ltr() {
+    let mut fonts = Fonts::new(16.0, None).unwrap();
+    let cols = 70;
+    let rows = 8;
+
+    // 1. 25-row indented ❯ message (with blank lines inside) followed by a
+    // non-indented Arabic heading and indented Arabic list items separated by a
+    // blank line. Every line must keep the exact same side across EVERY view_offset.
+    let mut script = String::from("❯ فقرة أولى داخل رسالة طويلة\r\n");
+    for i in 1..=24 {
+        if i == 10 || i == 20 {
+            script.push_str("\r\n");
+        } else {
+            script.push_str(&format!("  تكملة عربية رقم {i}\r\n"));
+        }
+    }
+    script.push_str("عنوان عربي جديد:\r\n");
+    script.push_str("  1. بند عربي أول\r\n");
+    script.push_str("\r\n");
+    script.push_str("  2. بند عربي ثان\x1b[?25l");
+
+    let mut t = Terminal::new(rows, cols, 200);
+    t.set_palette(Palette::dark());
+    Vt::new().feed(&mut t, script.as_bytes());
+    let total_lines = t.grid.scrollback.len() + rows;
+
+    let mut aligned_by_abs: std::collections::BTreeMap<usize, bool> = std::collections::BTreeMap::new();
+    for offset in 0..=t.grid.scrollback.len() {
+        t.grid.view_offset = offset;
+        let top = t.grid.viewport_top();
+        let mut r = Renderer::new();
+        r.rtl_align = true;
+        let _ = draw_frame(&t, &mut fonts, &mut r);
+        for ri in 0..rows {
+            let abs = (top + ri as isize) as usize;
+            assert!(abs < total_lines);
+            let lay = r.row_layout(ri).unwrap();
+            assert_bijection(lay, cols);
+            let is_right = lay.cell_at(cols - 1) != cols - 1;
+            if let Some(&prev) = aligned_by_abs.get(&abs) {
+                assert_eq!(
+                    is_right, prev,
+                    "scroll invariance violated at abs={abs} (view_offset={offset}, ri={ri}): prev_right={prev} now_right={is_right}"
+                );
+            } else {
+                aligned_by_abs.insert(abs, is_right);
+            }
+            let row = t.grid.viewport_row(ri);
+            let text: String = row.cells.iter().take(cols).map(|c| c.ch).collect();
+            let trimmed = text.trim();
+            if trimmed.starts_with("تكملة عربية") {
+                assert!(
+                    !is_right,
+                    "indented line inside ❯ block (abs={abs}, offset={offset}) flipped right: {trimmed:?}"
+                );
+            } else if trimmed == "عنوان عربي جديد:"
+                || trimmed == "1. بند عربي أول"
+                || trimmed == "2. بند عربي ثان"
+            {
+                assert!(
+                    is_right,
+                    "Arabic heading/list after ❯ block (abs={abs}, offset={offset}) failed to right-align: {trimmed:?}"
+                );
+            }
+        }
+    }
+
+    // 2. Soft-wrapped LTR row continuing onto an indented Arabic row stays
+    // left-aligned both live AND when the first row is scrolled off the top.
+    let cols_wrap = 24;
+    let mut tw = Terminal::new(3, cols_wrap, 20);
+    tw.set_palette(Palette::dark());
+    let wrap_script = "Hello world from ASCII!!  تكملة عربية\r\nسطر أخير\r\nثالث\x1b[?25l";
+    Vt::new().feed(&mut tw, wrap_script.as_bytes());
+    assert!(tw.grid.runs_on(0), "expected row 0 to soft-wrap onto row 1");
+    for offset in 0..=tw.grid.scrollback.len() {
+        tw.grid.view_offset = offset;
+        let top = tw.grid.viewport_top();
+        let mut r = Renderer::new();
+        r.rtl_align = true;
+        let _ = draw_frame(&tw, &mut fonts, &mut r);
+        for ri in 0..3usize {
+            let abs = top + ri as isize;
+            if abs == 1 {
+                let lay = r.row_layout(ri).unwrap();
+                assert_bijection(lay, cols_wrap);
+                assert_eq!(
+                    lay.cell_at(cols_wrap - 1),
+                    cols_wrap - 1,
+                    "soft-wrapped LTR -> indented Arabic row flipped right at view_offset={offset}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn blank_line_inside_prompt_keeps_second_paragraph_left_aligned() {
+    let mut fonts = Fonts::new(16.0, None).unwrap();
+    let cols = 70;
+    let script = "❯ فقرة أولى\r\n  تكملة\r\n\r\n  فقرة ثانية\r\nعنوان عربي\r\n  3. بند\x1b[?25l";
+    let t = make_term(8, cols, script);
+    let mut r = Renderer::new();
+    r.rtl_align = true;
+    let _ = draw_frame(&t, &mut fonts, &mut r);
+    assert_eq!(r.row_layout(0).unwrap().column_of(0), 0, "❯ فقرة أولى");
+    assert_eq!(r.row_layout(1).unwrap().cell_at(cols - 1), cols - 1, "  تكملة");
+    assert_eq!(r.row_layout(3).unwrap().cell_at(cols - 1), cols - 1, "  فقرة ثانية after blank line stays left");
+    assert_eq!(r.row_layout(4).unwrap().cell_at(cols - 1), 0, "non-indented Arabic heading resets and right-aligns");
+    assert_eq!(r.row_layout(5).unwrap().cell_at(cols - 1), 0, "indented Arabic item after heading right-aligns");
+}
