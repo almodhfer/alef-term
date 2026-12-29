@@ -62,6 +62,7 @@ pub struct Config {
     pub padding_y: f32,
     pub bidi_mode: BidiMode,
     pub rtl_align: bool,
+    pub rtl_tables: crate::table::RtlTables,
     pub copy_on_select: bool,
     pub ligatures: bool,
     /// macOS window tabs; when false, tabs share one window and its own bar.
@@ -121,6 +122,7 @@ impl Default for Config {
             padding_y: 10.0,
             bidi_mode: BidiMode::default(),
             rtl_align: false,
+            rtl_tables: crate::table::RtlTables::Off,
             copy_on_select: false,
             ligatures: true,
             native_tabs: true,

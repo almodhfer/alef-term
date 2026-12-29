@@ -384,6 +384,7 @@ fn layout_key(
     rtl_align: bool,
     prev_left_aligned: bool,
     generation: u64,
+    table: Option<crate::table::TableRow<'_>>,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = crate::hash::FoldHasher::default();
@@ -394,9 +395,19 @@ fn layout_key(
     caret.hash(&mut h);
     (mode as u8).hash(&mut h);
     bidi_on.hash(&mut h);
-    rtl_align.hash(&mut h);
-    prev_left_aligned.hash(&mut h);
+    (rtl_align && table.is_none()).hash(&mut h);
+    (prev_left_aligned && table.is_none()).hash(&mut h);
     generation.hash(&mut h);
+    match table {
+        None => 0u8.hash(&mut h),
+        Some(t) => {
+            1u8.hash(&mut h);
+            t.mode.hash(&mut h);
+            t.left.hash(&mut h);
+            t.right.hash(&mut h);
+            t.borders.hash(&mut h);
+        }
+    }
     let mut number = None;
     for (i, cell) in row.cells.iter().take(cols).enumerate() {
         if cell.ch.is_ascii_digit() {
@@ -447,6 +458,8 @@ pub struct Renderer {
     pub scroll_frac: f32,
     /// Opacity of the scrollbar, faded out when idle.
     pub scrollbar_alpha: f32,
+    /// Opt-in policy for closed RTL box-drawing tables.
+    pub rtl_tables: crate::table::RtlTables,
 }
 
 impl Renderer {
@@ -475,6 +488,7 @@ impl Renderer {
             live: Vec::new(),
             scroll_frac: 0.0,
             scrollbar_alpha: 0.0,
+            rtl_tables: crate::table::RtlTables::Off,
         }
     }
 
@@ -510,6 +524,11 @@ impl Renderer {
         let in_alt = term.grid.in_alt();
 
         let top = term.grid.viewport_top();
+        let tables = if self.rtl_tables != crate::table::RtlTables::Off && bidi_on && !term.grid.in_alt() {
+            crate::table::detect(term, self.rtl_tables, top + first, top + rows as isize - 1, bidi_on, cell_h)
+        } else {
+            crate::table::DetectedTables::default()
+        };
         let mut highlights = vec![None; cols];
         let mut colours = Vec::with_capacity(cols);
         // The background the program asked for, and whether a highlight or the
@@ -559,6 +578,7 @@ impl Renderer {
             } else {
                 None
             };
+            let table = tables.row_for(abs);
             let session_line = if in_alt {
                 abs as u64
             } else {
@@ -581,6 +601,7 @@ impl Renderer {
                 rtl_align,
                 row_prev_left,
                 fonts.generation(),
+                table,
             );
             self.live.push(key);
             if !self.cache.contains_key(&key) {
@@ -597,6 +618,7 @@ impl Renderer {
                         caret,
                         rtl_align,
                         prev_left_aligned: row_prev_left,
+                        table,
                     },
                 );
                 self.cache.insert(key, fresh);
@@ -732,7 +754,7 @@ impl Renderer {
                     continue;
                 }
                 let fg = colours[cell_idx].0;
-                crate::boxdraw::draw(
+                crate::boxdraw::draw_mirrored(
                     canvas,
                     cell.ch,
                     self.pad_x + col as f32 * cell_w,
@@ -740,6 +762,7 @@ impl Renderer {
                     cell_w,
                     cell_h,
                     fg,
+                    layout.mirror_boxdraw,
                 );
             }
 

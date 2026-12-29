@@ -29,6 +29,8 @@ pub struct File {
     pub bidi_mode: Option<String>,
     /// Right-align eligible single-segment RTL lines on the primary screen.
     pub rtl_align: Option<bool>,
+    /// "off", "align" or "mirror".
+    pub rtl_tables: Option<String>,
     pub copy_on_select: Option<bool>,
     /// Programming ligatures in Latin text; on unless set to false.
     pub ligatures: Option<bool>,
@@ -231,6 +233,14 @@ impl File {
                 "ltr" => BidiMode::ForceLtr,
                 "rtl" => BidiMode::ForceRtl,
                 _ => return Err(anyhow!("bidi_mode: expected auto, ltr or rtl, got {mode:?}")),
+            };
+        }
+        if let Some(tables) = &self.rtl_tables {
+            cfg.rtl_tables = match tables.as_str() {
+                "off" => crate::table::RtlTables::Off,
+                "align" => crate::table::RtlTables::Align,
+                "mirror" => crate::table::RtlTables::Mirror,
+                _ => return Err(anyhow!("rtl_tables: expected off, align or mirror, got {tables:?}")),
             };
         }
         if let Some(v) = self.scrollback {
