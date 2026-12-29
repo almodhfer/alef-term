@@ -33,21 +33,11 @@ for s in 48 128 256 512; do
 done
 
 # StartupWMClass matches the window class the app sets, so the launcher and
-# the dock show the icon for its windows.
-cat > "$DATA/applications/alef-term.desktop" <<DESKTOP
-[Desktop Entry]
-Type=Application
-Name=Alef
-Name[ar]=ألف
-GenericName=Terminal
-Comment=An Arabic-first terminal
-Exec=$BIN/alef-term
-Icon=alef-term
-Terminal=false
-Categories=System;TerminalEmulator;
-Keywords=shell;terminal;console;arabic;rtl;
-StartupWMClass=alef-term
-DESKTOP
+# the dock show the icon for its windows. The installed tarball carries the
+# entry beside this script; a source checkout has it under packaging/.
+DESKTOP="$HERE/alef-term.desktop"
+[ -f "$DESKTOP" ] || DESKTOP="$HERE/../packaging/alef-term.desktop"
+sed "s|^Exec=.*|Exec=$BIN/alef-term|" "$DESKTOP" > "$DATA/applications/alef-term.desktop"
 
 command -v update-desktop-database >/dev/null && update-desktop-database -q "$DATA/applications" || true
 command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q -t "$ICONS" || true

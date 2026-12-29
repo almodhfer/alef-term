@@ -55,8 +55,28 @@ brew install --cask almodhfer/tap/alef-term
 
 This installs `Alef.app` and puts `alef-term` on the PATH.
 
-**Linux (x86-64).** Download `alef-term-<version>-linux-x86_64.tar.gz` from the
-[releases page](https://github.com/almodhfer/alef-term/releases), then:
+**Linux (x86-64 and aarch64).** Download the package for your architecture from
+the [releases page](https://github.com/almodhfer/alef-term/releases).
+
+Debian or Ubuntu (`amd64` or `arm64`):
+
+```sh
+sudo apt install ./alef-term_<version>-1_amd64.deb   # -1_arm64.deb on aarch64
+```
+
+Fedora or RHEL (`x86_64` or `aarch64`):
+
+```sh
+sudo dnf install ./alef-term-<version>-1.x86_64.rpm   # .aarch64.rpm on aarch64
+```
+
+Arch Linux (`x86_64` or `aarch64`):
+
+```sh
+sudo pacman -U ./alef-term-<version>-1-x86_64.pkg.tar.zst   # -aarch64 on aarch64
+```
+
+Alternatively, the x86-64 tarball installs for the current user:
 
 ```sh
 tar -xzf alef-term-*-linux-x86_64.tar.gz
