@@ -283,7 +283,9 @@ combining marks, DEC line-drawing charset, bracketed paste, focus events, window
 hyperlinks (OSC 8), default colour set/query/reset (OSC 10/11/12, 104, 110–112) so
 programs can learn the background and pick a theme, light/dark scheme reports
 (`CSI ?996n`, and mode 2031 to be told when the theme changes), the working directory
-(OSC 7) and prompt marks (OSC 133) for jumping between commands, cursor shape (DECSCUSR:
+(OSC 7) and prompt marks (OSC 133) for jumping between commands and keeping
+shell prompts left-to-right beside Arabic input (even in forced RTL mode),
+cursor shape (DECSCUSR:
 block, underline, bar, blinking or steady), a visual bell, desktop notifications (OSC 9, 777 and 99), clipboard writes (OSC 52), synchronized output (?2026) so
 full-screen programs do not tear mid-repaint, mode reporting (DECRQM) so they
 can detect it, device status reports, mouse
@@ -304,3 +306,26 @@ They go when their line leaves the scrollback, when the screen is cleared, when
 another picture replaces them, or, for a full-screen program's, when it exits. A
 session keeps at most 256 of them and 128 MB of pixels; past that the ones hidden
 behind others go first, then the oldest.
+
+### Shell prompt marks in zsh (with Conda)
+
+Fish 4.0 and newer emit OSC 133 automatically. For zsh, add this after
+`conda initialize` and theme setup in `~/.zshrc` so prompts (including Conda's
+`(base) ` prefix) stay isolated from Arabic input even in forced RTL mode
+(`Cmd R`), and `Shift` `↑` / `↓` jump between commands:
+
+```zsh
+# Place AFTER conda initialize / theme setup in ~/.zshrc
+_alef_precmd()  { printf '\e]133;D;%s\e\\\e]133;A\e\\' "$?"; }
+_alef_preexec() { printf '\e]133;C\e\\'; }
+autoload -Uz add-zsh-hook
+add-zsh-hook precmd  _alef_precmd
+add-zsh-hook preexec _alef_preexec
+PROMPT+=$'%{\e]133;B\e\\%}'
+```
+
+`OSC 133;A` runs in `precmd` before Conda prepends `(base) `, and `OSC 133;B`
+is wrapped in `%{...%}` at the end of `PROMPT` so zsh's width calculation is
+unaffected. When ZLE redraws the prompt on window resize (`SIGWINCH`) or
+`Ctrl L` without re-running `precmd`, Alef keeps the prompt phase active until
+`OSC 133;C` / `D` and re-stamps the redrawn prompt on `OSC 133;B`.

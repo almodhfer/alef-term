@@ -381,6 +381,8 @@ fn layout_key(
     caret: Option<usize>,
     mode: crate::term::BidiMode,
     bidi_on: bool,
+    rtl_align: bool,
+    prev_left_aligned: bool,
     generation: u64,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -392,6 +394,8 @@ fn layout_key(
     caret.hash(&mut h);
     (mode as u8).hash(&mut h);
     bidi_on.hash(&mut h);
+    rtl_align.hash(&mut h);
+    prev_left_aligned.hash(&mut h);
     generation.hash(&mut h);
     let mut number = None;
     for (i, cell) in row.cells.iter().take(cols).enumerate() {
@@ -404,8 +408,14 @@ fn layout_key(
         }
         cell.ch.hash(&mut h);
         cell.marks().hash(&mut h);
-        // Only the attributes that pick a font, or a cell's width, matter.
-        (cell.attrs & (Attrs::BOLD | Attrs::ITALIC | Attrs::WIDE_LEADING | Attrs::WIDE_SPACER))
+        // Only the attributes that pick a font, a cell's width, or prompt
+        // isolation matter.
+        (cell.attrs
+            & (Attrs::BOLD
+                | Attrs::ITALIC
+                | Attrs::WIDE_LEADING
+                | Attrs::WIDE_SPACER
+                | Attrs::PROMPT))
             .bits()
             .hash(&mut h);
     }
@@ -416,6 +426,8 @@ pub struct Renderer {
     pub layouter: Layouter,
     /// Readability policy, 1 disables adjustment. The application configures it.
     pub minimum_contrast: f32,
+    /// Right-align eligible single-segment RTL rows on the primary screen.
+    pub rtl_align: bool,
     contrast_cache: crate::hash::FastMap<(u32, u32, u32), Rgb>,
     /// Cache key of each visible row's layout from the last frame. Mouse
     /// hit-testing looks the layout up through these.
@@ -454,6 +466,7 @@ impl Renderer {
         Renderer {
             layouter: Layouter::new(),
             minimum_contrast: 1.0,
+            rtl_align: false,
             contrast_cache: Default::default(),
             layouts: Vec::new(),
             pad_x: 12.0,
@@ -494,6 +507,7 @@ impl Renderer {
         let frac = self.scroll_frac.clamp(0.0, 1.0);
         let first: isize = if frac > 0.0 { -1 } else { 0 };
         let bidi_on = term.modes.contains(crate::term::Modes::BIDI);
+        let in_alt = term.grid.in_alt();
 
         let top = term.grid.viewport_top();
         let mut highlights = vec![None; cols];
@@ -505,12 +519,18 @@ impl Renderer {
         let blank = crate::grid::Cell::default();
         // Direction of the sentence running into the next row, when one does.
         let mut continues = direction_above(&term.grid, top + first, cols);
+        let mut prev_left_aligned = if self.rtl_align && !in_alt {
+            left_aligned_above(&term.grid, top + first, cols)
+        } else {
+            false
+        };
         for ri in first..rows as isize {
             let abs = top + ri;
             let Some(row) = term.grid.line(abs) else {
                 if ri >= 0 {
                     keys.push(0);
                 }
+                prev_left_aligned = false;
                 continue;
             };
 
@@ -539,8 +559,29 @@ impl Renderer {
             } else {
                 None
             };
-            let key =
-                layout_key(row, cols, &pre, &post, base, caret, term.bidi_mode, bidi_on, fonts.generation());
+            let session_line = if in_alt {
+                abs as u64
+            } else {
+                term.grid.scrolled.saturating_sub(term.grid.scrollback.len() as u64) + abs as u64
+            };
+            let row_has_image = abs >= 0 && term.images.iter().any(|p| {
+                p.on_alt == in_alt && session_line >= p.line && session_line < p.line + p.rows(cell_h)
+            });
+            let rtl_align = self.rtl_align && !in_alt && !row_has_image;
+            let row_prev_left = if rtl_align { prev_left_aligned } else { false };
+            let key = layout_key(
+                row,
+                cols,
+                &pre,
+                &post,
+                base,
+                caret,
+                term.bidi_mode,
+                bidi_on,
+                rtl_align,
+                row_prev_left,
+                fonts.generation(),
+            );
             self.live.push(key);
             if !self.cache.contains_key(&key) {
                 let fresh = self.layouter.layout_row_ctx(
@@ -549,13 +590,29 @@ impl Renderer {
                     fonts,
                     term.bidi_mode,
                     bidi_on,
-                    crate::layout::RowContext { pre: &pre, post: &post, base, caret },
+                    crate::layout::RowContext {
+                        pre: &pre,
+                        post: &post,
+                        base,
+                        caret,
+                        rtl_align,
+                        prev_left_aligned: row_prev_left,
+                    },
                 );
                 self.cache.insert(key, fresh);
             }
             let layout = self.cache.get(&key).expect("just inserted");
             if term.grid.runs_on(abs) {
                 continues = layout.continues;
+            }
+            if self.rtl_align && !in_alt {
+                if row_is_blank(row, cols) {
+                    prev_left_aligned = false;
+                } else {
+                    prev_left_aligned = row_starts_left_prompt(row, cols)
+                        || (term.grid.runs_on(abs) && layout.continues == Some(false))
+                        || (prev_left_aligned && row_is_indented(row, cols));
+                }
             }
             let y = grid_top + (ri as f32 + frac) * cell_h;
 
@@ -1181,6 +1238,50 @@ fn row_tail(row: &crate::grid::Row, cols: usize) -> String {
 
 /// Direction of the sentence that runs into line `abs` from the rows above it,
 /// for the first row drawn; the rows below follow from their neighbours.
+/// Whether `row` consists solely of blank cells within `cols`.
+fn row_is_blank(row: &crate::grid::Row, cols: usize) -> bool {
+    row.cells.iter().take(cols).all(|c| c.ch == ' ' && c.marks().is_empty())
+}
+
+/// Whether `row` opens with a semantic prompt or shell/prompt sigil.
+fn row_starts_left_prompt(row: &crate::grid::Row, cols: usize) -> bool {
+    row.cells
+        .iter()
+        .take(cols)
+        .find(|c| c.ch != ' ' || !c.marks().is_empty())
+        .is_some_and(|c| {
+            c.attrs.contains(Attrs::PROMPT)
+                || matches!(c.ch, '$' | '%' | '#' | '>' | '❯' | '➜')
+        })
+}
+
+/// Whether `row` starts with leading indentation.
+fn row_is_indented(row: &crate::grid::Row, cols: usize) -> bool {
+    cols > 0
+        && row
+            .cells
+            .first()
+            .is_some_and(|c| c.ch == ' ' && c.marks().is_empty())
+}
+
+/// Seed `prev_left_aligned` for row `first` by scanning upward to the nearest
+/// blank row (bounded to 16 rows).
+fn left_aligned_above(grid: &crate::grid::Grid, first: isize, cols: usize) -> bool {
+    let mut above = Vec::new();
+    for back in 1..=16isize {
+        let Some(row) = grid.line(first - back) else { break };
+        if row_is_blank(row, cols) {
+            break;
+        }
+        above.push(row);
+    }
+    let mut prev = false;
+    for row in above.into_iter().rev() {
+        prev = row_starts_left_prompt(row, cols) || (prev && row_is_indented(row, cols));
+    }
+    prev
+}
+
 fn direction_above(grid: &crate::grid::Grid, abs: isize, cols: usize) -> Option<bool> {
     /// Far enough for any sentence, and a bound on one endless line of data.
     const MAX_ROWS: isize = 50;
@@ -1196,9 +1297,15 @@ fn direction_above(grid: &crate::grid::Grid, abs: isize, cols: usize) -> Option<
         if last { r.cells.iter().take(cols).last() } else { r.cells.first() }
     }).is_some_and(|c| c.ch == ' ' && !c.attrs.contains(Attrs::WIDE_SPACER));
     (from..abs).filter_map(|line| Some((line, grid.line(line)?))).fold(None, |base: Option<bool>, (line, row)| {
-        let base = base.filter(|_| !(edge_blank(line, false) && edge_blank(line - 1, true)));
-        let text: String = row.cells.iter().take(cols)
-            .filter(|c| !c.attrs.contains(Attrs::WIDE_SPACER))
+        let cells = &row.cells[..row.cells.len().min(cols)];
+        let leading_prompt = cells.iter().take_while(|c| c.attrs.contains(Attrs::PROMPT)).count();
+        let base = if leading_prompt > 0 {
+            None
+        } else {
+            base.filter(|_| !(edge_blank(line, false) && edge_blank(line - 1, true)))
+        };
+        let text: String = cells[leading_prompt..].iter()
+            .filter(|c| !c.attrs.contains(Attrs::WIDE_SPACER) && !c.attrs.contains(Attrs::PROMPT))
             .map(|c| c.ch)
             .collect();
         crate::layout::direction_at_end(&text, base)

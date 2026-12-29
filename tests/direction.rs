@@ -118,3 +118,32 @@ fn a_cleared_or_other_screen_does_not_continue_the_history_above_it() {
     Vt::new().feed(&mut term, format!("{above}\x1b[?1049htop\x1b[?1049l").as_bytes());
     assert_eq!(logical_line(&term, 0), (0, 1));
 }
+
+#[test]
+fn wrapped_arabic_command_after_osc_133_prompt_keeps_rtl_when_scrolled() {
+    // 14 cols: row 0 ("user@h % افتح ") scrolls above the 2-row viewport, so
+    // row 1 starts with an LTR token ("README") and must inherit RTL via
+    // direction_above after skipping the PROMPT cells.
+    let prompt_and_cmd = "\x1b]133;A\x07user@h % \x1b]133;B\x07افتح README ثم، عربي";
+    let drawn = rows(prompt_and_cmd, 2, 14);
+    assert_eq!(drawn[0], "برع ،مث README", "second row should inherit RTL after scrolled prompt row");
+    assert_eq!(drawn[1], "ي");
+}
+
+#[test]
+fn wrapped_arabic_command_with_trailing_rprompt_keeps_rtl_when_scrolled() {
+    // Row 0 has a left prompt, Arabic input, and a trailing k=r RPROMPT wrapped
+    // in OSC 133;A;k=r .. 133;B. direction_above must skip the leading prompt
+    // and filter out the trailing RPROMPT without skipping past the Arabic input.
+    let cols = 20;
+    let prompt_and_cmd = concat!(
+        "\x1b]133;A\x07user@h % \x1b]133;B\x07افتح ",
+        "\x1b]133;A;k=r\x07 12:34\x1b]133;B\x07",
+        "README ثم، عربي هنان\r\n"
+    );
+    let drawn = rows(prompt_and_cmd, 2, cols);
+    assert_eq!(
+        drawn[0], "نانه يبرع ،مث README",
+        "row 1 starting with README must inherit RTL even when row 0 has a trailing k=r RPROMPT"
+    );
+}

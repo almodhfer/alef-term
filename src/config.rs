@@ -27,6 +27,8 @@ pub struct File {
     pub padding_y: Option<f32>,
     /// "auto", "ltr" or "rtl".
     pub bidi_mode: Option<String>,
+    /// Right-align eligible single-segment RTL lines on the primary screen.
+    pub rtl_align: Option<bool>,
     pub copy_on_select: Option<bool>,
     /// Programming ligatures in Latin text; on unless set to false.
     pub ligatures: Option<bool>,
@@ -251,6 +253,7 @@ impl File {
             if !(0.0..=100.0).contains(&v) { return Err(anyhow!("touch_scroll: expected 0..=100")); }
             cfg.wheel.touch = v;
         }
+        if let Some(v) = self.rtl_align { cfg.rtl_align = v; }
         if let Some(v) = self.copy_on_select { cfg.copy_on_select = v; }
         if let Some(v) = self.ligatures { cfg.ligatures = v; }
         if let Some(v) = self.native_tabs { cfg.native_tabs = v; }

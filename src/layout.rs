@@ -62,6 +62,12 @@ pub struct RowContext<'a> {
     /// The cell the cursor is on. After the end of a text it takes the place
     /// of the next letter, which for Arabic is to the left; see [`caret_at`].
     pub caret: Option<usize>,
+    /// Right-align a single unsplit RTL segment by shifting unused trailing
+    /// blank cells to the left edge as a bijective column permutation.
+    pub rtl_align: bool,
+    /// True when the preceding row started a left-aligned prompt/input block
+    /// (so an indented RTL continuation line stays left-aligned with it).
+    pub prev_left_aligned: bool,
 }
 
 /// Stands for the cursor among the characters of a row. It has no glyph, and
@@ -78,7 +84,11 @@ pub fn caret_at(row: &Row, cols: usize, cell: usize) -> Option<usize> {
     let blank = |i: usize| {
         cells.get(i).is_none_or(|c| c.ch == ' ' && c.marks().is_empty() && !c.attrs.contains(Attrs::WIDE_SPACER))
     };
-    let barrier = |i: usize| cells.get(i).is_some_and(|c| crate::boxdraw::is_procedural(c.ch) || c.ch == '\t');
+    let barrier = |i: usize| {
+        cells.get(i).is_some_and(|c| {
+            crate::boxdraw::is_procedural(c.ch) || c.ch == '\t' || c.attrs.contains(Attrs::PROMPT)
+        })
+    };
     if cell >= cells.len() || !blank(cell) || !(blank(cell + 1) || barrier(cell + 1)) {
         return None;
     }
@@ -161,10 +171,45 @@ impl RowLayout {
     }
 }
 
+/// Returns true for a whitespace-delimited token that is technical syntax
+/// (shortcut `Cmd+Shift+P`, CLI flag `--locked`, path `src/render.rs`, URL,
+/// env assignment, dotted filename/module) rather than ordinary Latin prose.
+fn is_syntax_token(raw: &str) -> bool {
+    let trim = |c: char| {
+        matches!(
+            c,
+            '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | ',' | ';' | ':' | '.' | '!' | '?' | '،' | '؛'
+        )
+    };
+    let tok = raw.trim_matches(trim);
+    if tok.is_empty() {
+        return false;
+    }
+    if tok.starts_with('-') && tok.len() > 1 {
+        return true;
+    }
+    if tok.contains(['+', '/', '\\', '=', '_', '@', '$']) {
+        return true;
+    }
+    let bytes = tok.as_bytes();
+    for i in 1..bytes.len().saturating_sub(1) {
+        if matches!(bytes[i], b'.' | b':')
+            && bytes[i - 1].is_ascii_alphanumeric()
+            && bytes[i + 1].is_ascii_alphanumeric()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// A terminal field can be prose or shell syntax. Keep recognizable prompt
 /// sigils and paths anchored, while applying P2/P3 to ordinary sentences.
 /// This is deliberately small: ambiguous output can use the forced modes.
 fn auto_base(text: &str) -> Option<Level> {
+    if text.is_ascii() {
+        return Some(Level::ltr());
+    }
     let first = text.split_whitespace().next().unwrap_or("");
     let prompt = first.starts_with(['$', '%', '#', '>', '❯', '➜']);
     // A slash also joins Arabic alternatives (و/أو), and a dot also separates
@@ -180,38 +225,101 @@ fn auto_base(text: &str) -> Option<Level> {
     // An English sentence that merely opens with an Arabic word — a glossary
     // entry, "- حفيف (Hafeef): the rustle of leaves" — is still an English
     // sentence. First-strong would flip the whole line, so the script that
-    // carries most of the letters wins; a tie falls back to P2/P3.
+    // carries most of the prose letters wins; a tie falls back to P2/P3.
+    // Technical syntax tokens (shortcuts, flags, paths, URLs, env vars) are
+    // excluded from the Latin count so they do not flip Arabic prose to LTR.
     let (mut ltr, mut rtl) = (0usize, 0usize);
-    for c in text.chars() {
-        match unicode_bidi::bidi_class(c) {
-            BidiClass::L => ltr += 1,
-            BidiClass::R | BidiClass::AL => rtl += 1,
-            _ => {}
+    for tok in text.split_whitespace() {
+        let count_ltr = !is_syntax_token(tok);
+        for c in tok.chars() {
+            match unicode_bidi::bidi_class(c) {
+                BidiClass::L if count_ltr => ltr += 1,
+                BidiClass::R | BidiClass::AL => rtl += 1,
+                _ => {}
+            }
         }
     }
     (ltr > rtl).then(Level::ltr)
+}
+
+#[inline]
+fn is_rtl_char(c: char) -> bool {
+    matches!(unicode_bidi::bidi_class(c), BidiClass::R | BidiClass::AL)
+}
+
+fn leading_prefix_len(
+    ch: &dyn Fn(usize) -> Option<char>,
+    len: usize,
+    rtl_at: &dyn Fn(usize) -> bool,
+) -> usize {
+    let mut off = 0usize;
+    let mut after_ts = false;
+    while off < len {
+        let Some((n, is_ts)) = next_leading_prefix(&|i| ch(off + i), len - off, after_ts) else {
+            break;
+        };
+        if !(off + n..len).any(rtl_at) {
+            break;
+        }
+        off += n;
+        after_ts = is_ts;
+    }
+    off
 }
 
 /// Base direction of the field that reaches the end of `text`, a row above the
 /// first one on screen; `base` is that of the field it continues itself. Rows
 /// below take theirs from [`RowLayout::continues`]; this is only for where
 /// drawing starts.
+#[inline]
+fn is_inline_quoted_box(ch: char, prev: Option<char>, next: Option<char>) -> bool {
+    crate::boxdraw::is_procedural(ch)
+        && matches!(
+            (prev, next),
+            (Some('('), Some(')'))
+                | (Some('['), Some(']'))
+                | (Some('{'), Some('}'))
+                | (Some('«'), Some('»'))
+                | (Some('`'), Some('`'))
+                | (Some('\''), Some('\''))
+                | (Some('"'), Some('"'))
+        )
+}
+
 pub fn direction_at_end(text: &str, base: Option<bool>) -> Option<bool> {
     let mut start = 0;
     let mut blank = false;
-    for (i, c) in text.char_indices() {
-        let barrier = crate::boxdraw::is_procedural(c) || c == '\t';
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    for (idx, &(i, c)) in chars.iter().enumerate() {
+        let prev = idx.checked_sub(1).map(|p| chars[p].1);
+        let next = chars.get(idx + 1).map(|&(_, nc)| nc);
+        let barrier = (crate::boxdraw::is_procedural(c) && !is_inline_quoted_box(c, prev, next))
+            || c == '\t';
         if barrier || (c == ' ' && blank) {
             start = i + c.len_utf8();
         }
         blank = c == ' ';
     }
-    let field = &text[start..];
+    let field = text[start..].trim_start_matches(' ');
     if field.trim().is_empty() {
         return None;
     }
-    base.filter(|_| start == 0)
-        .or_else(|| Some(ParagraphBidiInfo::new(field, auto_base(field)).paragraph_level.is_rtl()))
+    if start == 0 {
+        if let Some(b) = base {
+            return Some(b);
+        }
+    }
+    let body = if field.chars().any(is_rtl_char) {
+        let chars: Vec<char> = field.chars().collect();
+        let ch = |i: usize| chars.get(i).copied();
+        let rtl_at = |i: usize| chars.get(i).is_some_and(|&c| is_rtl_char(c));
+        let off = leading_prefix_len(&ch, chars.len(), &rtl_at);
+        let byte_off = field.char_indices().nth(off).map_or(field.len(), |(b, _)| b);
+        &field[byte_off..]
+    } else {
+        field
+    };
+    Some(ParagraphBidiInfo::new(body, auto_base(body)).paragraph_level.is_rtl())
 }
 
 /// Whether two cells differ in colour the way a line number does from its line.
@@ -221,11 +329,184 @@ pub(crate) fn told_apart(row: &Row, a: usize, b: usize) -> bool {
     look(a) != look(b)
 }
 
-/// Split the field `items[ts..te]` into `(start, end, reorder)` segments,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SegMode {
+    /// Strictly logical order (box-drawing, >=2 blanks, edge padding, record delimiters).
+    Barrier,
+    /// Isolated UAX #9 HL4 segment with forced LTR base (HL1 = 0), immune to ForceRtl.
+    /// Used for semantic prompt cells (`Attrs::PROMPT`) so Arabic directory names
+    /// inside prompts (`~/مشاريع % `) still join & reorder properly while prompt
+    /// chrome stays pinned LTR on the left.
+    PromptLtr,
+    /// Normal segment: base level determined by `BidiMode` (`Auto` / `ForceLtr` / `ForceRtl`).
+    Normal,
+}
+
+/// Match a leading ISO timestamp (`YYYY-MM-DD[T ]HH:MM:SS([.,]frac 1..=9)?(Z|[+-]HH:?MM)?`
+/// or `HH:MM:SS([.,]frac 1..=9)?`) followed by a single space.
+/// `ch(i)` must return `None` for out-of-bounds indices or characters with combining marks.
+fn iso_timestamp_len(ch: &dyn Fn(usize) -> Option<char>, len: usize) -> Option<usize> {
+    let two_digits = |i: usize| -> Option<u8> {
+        let a = ch(i)?.to_digit(10)?;
+        let b = ch(i + 1)?.to_digit(10)?;
+        Some((a * 10 + b) as u8)
+    };
+    let mut p = 0;
+    let has_date = (0..4).all(|i| ch(i).is_some_and(|c| c.is_ascii_digit()))
+        && ch(4) == Some('-')
+        && two_digits(5).is_some_and(|m| (1..=12).contains(&m))
+        && ch(7) == Some('-')
+        && two_digits(8).is_some_and(|d| (1..=31).contains(&d))
+        && matches!(ch(10), Some('T' | ' '));
+    if has_date {
+        p = 11;
+    }
+    if !(two_digits(p).is_some_and(|h| h <= 23)
+        && ch(p + 2) == Some(':')
+        && two_digits(p + 3).is_some_and(|m| m <= 59)
+        && ch(p + 5) == Some(':')
+        && two_digits(p + 6).is_some_and(|s| s <= 60))
+    {
+        return None;
+    }
+    p += 8;
+    if matches!(ch(p), Some('.' | ',')) {
+        p += 1;
+        let start = p;
+        while p < len && ch(p).is_some_and(|c| c.is_ascii_digit()) {
+            p += 1;
+        }
+        if !(1..=9).contains(&(p - start)) {
+            return None;
+        }
+    }
+    if has_date {
+        if ch(p) == Some('Z') {
+            p += 1;
+        } else if matches!(ch(p), Some('+' | '-')) {
+            p += 1;
+            if !two_digits(p).is_some_and(|h| h <= 23) {
+                return None;
+            }
+            p += 2;
+            if ch(p) == Some(':') {
+                p += 1;
+            }
+            if !two_digits(p).is_some_and(|m| m <= 59) {
+                return None;
+            }
+            p += 2;
+        }
+    }
+    (p < len && ch(p) == Some(' ')).then_some(p + 1)
+}
+
+fn is_mixed_hex_sha(ch: &dyn Fn(usize) -> Option<char>, start: usize, end: usize) -> bool {
+    let (mut has_digit, mut has_alpha) = (false, false);
+    for i in start..end {
+        match ch(i) {
+            Some(c) if c.is_ascii_digit() => has_digit = true,
+            Some(c) if c.is_ascii_hexdigit() => has_alpha = true,
+            _ => return false,
+        }
+    }
+    has_digit && has_alpha
+}
+
+const LOG_LEVEL_TAGS: &[&str] = &[
+    "TRACE", "DEBUG", "INFO", "WARN", "WARNING", "ERROR", "ERR", "FATAL", "CRITICAL",
+];
+
+/// Match a leading bracketed ASCII machine tag followed by optional `:` and `' '`.
+///
+/// Immediately after an ISO timestamp, any 1..=32 char printable ASCII tag with
+/// at least one ASCII alphanumeric is accepted. Standalone brackets match only:
+/// - standard log severity levels (`[WARN]`, `[INFO]`, `[ERROR]`, ...), or
+/// - git commit ref+SHA tags (`[main a3f9c21]`, `[feature/rtl 9f8e7d6]`).
+///
+/// Checklists (`[ ]`, `[x]`), citations (`[1]`, `[a]`, `[ب]`), and arbitrary
+/// bracketed prose (`[Hello world!]`, `[Ref A]`, `[sic]`) are never peeled.
+fn bracket_tag_len(ch: &dyn Fn(usize) -> Option<char>, len: usize, after_ts: bool) -> Option<usize> {
+    if ch(0) != Some('[') {
+        return None;
+    }
+    let mut inner = String::new();
+    let mut i = 1;
+    while i < len {
+        let c = ch(i)?;
+        if c == ']' {
+            if !(1..=32).contains(&inner.len()) {
+                return None;
+            }
+            let matched = if after_ts {
+                inner.bytes().any(|b| b.is_ascii_alphanumeric())
+            } else if LOG_LEVEL_TAGS.iter().any(|lvl| inner.eq_ignore_ascii_case(lvl)) {
+                true
+            } else if let Some((branch, sha)) = inner.split_once(' ') {
+                !branch.is_empty()
+                    && !branch.contains(' ')
+                    && (7..=40).contains(&sha.len())
+                    && sha.bytes().all(|b| b.is_ascii_hexdigit())
+                    && sha.bytes().any(|b| b.is_ascii_digit())
+                    && sha.bytes().any(|b| b.is_ascii_alphabetic())
+            } else {
+                false
+            };
+            if !matched {
+                return None;
+            }
+            let mut end = i + 1;
+            if ch(end) == Some(':') {
+                end += 1;
+            }
+            return (end < len && ch(end) == Some(' ')).then_some(end + 1);
+        }
+        if !c.is_ascii() || c.is_ascii_control() || c == '[' || i > 32 {
+            return None;
+        }
+        inner.push(c);
+        i += 1;
+    }
+    None
+}
+
+/// Match a leading full SHA-1 (40) or SHA-256 (64) ASCII hex digest containing
+/// at least one digit and one hex letter, followed by a single space.
+/// Short bare hex tokens (e.g. 7–8 chars) are intentionally excluded because
+/// they collide with real words/years such as `cafe2026`.
+fn full_hex_sha_len(ch: &dyn Fn(usize) -> Option<char>, len: usize) -> Option<usize> {
+    let mut i = 0;
+    while i < len && ch(i).is_some_and(|c| c.is_ascii_hexdigit()) {
+        i += 1;
+    }
+    (matches!(i, 40 | 64)
+        && is_mixed_hex_sha(ch, 0, i)
+        && i < len
+        && ch(i) == Some(' '))
+    .then_some(i + 1)
+}
+
+fn next_leading_prefix(
+    ch: &dyn Fn(usize) -> Option<char>,
+    len: usize,
+    after_ts: bool,
+) -> Option<(usize, bool)> {
+    if let Some(n) = iso_timestamp_len(ch, len) {
+        return Some((n, true));
+    }
+    if let Some(n) = bracket_tag_len(ch, len, after_ts) {
+        return Some((n, false));
+    }
+    if let Some(n) = full_hex_sha_len(ch, len) {
+        return Some((n, false));
+    }
+    None
+}
+
+/// Split the field `items[ts..te]` into `(start, end, mode)` segments,
 /// keeping the parts that are structure rather than text where they were sent.
 ///
-/// Two shapes are recognised, and only in a field that holds right-to-left
-/// text at all:
+/// The recognised shapes apply only in a field that holds right-to-left text:
 ///
 /// - An editor's line number: digits opening the row or a pane beside a file
 ///   tree, one blank, then text in a different colour. Left in the paragraph,
@@ -235,30 +516,62 @@ pub(crate) fn told_apart(row: &Row, a: usize, b: usize) -> bool {
 ///   borders do, so the columns keep their order and each reorders inside
 ///   itself. A delimiter followed by a blank is punctuation and stays text.
 ///
+/// Leading technical prefixes (ISO timestamps, machine bracket tags, full
+/// 40/64-char hex digests) are **not** split into barrier segments: instead
+/// they stay in the single segment and are isolated with draw-time `LRI…PDI`
+/// (UAX #9 HL1+HL3) when the remainder resolves RTL, so the prefix sits intact
+/// LTR at the start (right side) of the Arabic line and never collides with its
+/// end.
+///
 /// An Arabic sentence that merely opens with a number — "3 كتب", "1. أولا" —
-/// matches neither and remains one right-to-left paragraph.
+/// or citation `[1] العنصر الأول` matches none of these and remains one
+/// right-to-left paragraph.
+// Keep out of layout_row_ctx's hot non-RTL loop to avoid LLVM register pressure.
+#[inline(never)]
 fn structured_fields(
     items: &[Item],
     row: &Row,
     mut ts: usize,
     te: usize,
     leads: bool,
-    out: &mut Vec<(usize, usize, bool)>,
+    isolate_prefix: bool,
+    out: &mut Vec<(usize, usize, SegMode)>,
 ) {
     let blank = |it: &Item| it.ch == ' ' && it.marks.is_empty();
-    let rtl = |it: &Item| matches!(unicode_bidi::bidi_class(it.ch), BidiClass::R | BidiClass::AL);
+    let rtl = |it: &Item| is_rtl_char(it.ch);
     if !items[ts..te].iter().any(rtl) {
-        out.push((ts, te, true));
+        out.push((ts, te, SegMode::Normal));
         return;
     }
+
     let digits = |from: usize| items[from..te].iter().take_while(|it| it.ch.is_ascii_digit()).count();
 
     let d = digits(ts);
     if leads && d > 0 && ts + d + 1 < te && blank(&items[ts + d])
         && told_apart(row, items[ts].cell, items[ts + d + 1].cell)
     {
-        out.push((ts, ts + d + 1, false));
+        out.push((ts, ts + d + 1, SegMode::Barrier));
         ts += d + 1;
+    }
+
+    // Recognized leading prefixes (timestamps, bracket tags, full hex digests):
+    // when rtl_align is enabled, keep them in the single segment so UAX #9
+    // HL1+HL3 can isolate them at the right start via draw-time LRI…PDI; by
+    // default (!rtl_align), peel them into a left-pinned barrier segment so
+    // timestamp columns stay straight with surrounding English log lines.
+    if leads {
+        let slice = &items[ts..te];
+        let ch = |i: usize| slice.get(i).filter(|it| it.marks.is_empty()).map(|it| it.ch);
+        let rtl_at = |i: usize| slice.get(i).is_some_and(rtl);
+        let off = leading_prefix_len(&ch, slice.len(), &rtl_at);
+        if off > 0 {
+            if isolate_prefix {
+                out.push((ts, te, SegMode::Normal));
+                return;
+            }
+            out.push((ts, ts + off, SegMode::Barrier));
+            ts += off;
+        }
     }
 
     let d = digits(ts);
@@ -266,7 +579,7 @@ fn structured_fields(
         let delim = items[ts + d].ch;
         let next = &items[ts + d + 1];
         if [',', ';', '|', ':'].contains(&delim) && !next.ch.is_ascii_digit() && !blank(next) {
-            out.push((ts, ts + d + 1, false));
+            out.push((ts, ts + d + 1, SegMode::Barrier));
             ts += d + 1;
             // A colon introduces the rest of the line (`grep -n`); the others
             // separate every field of the record.
@@ -274,9 +587,9 @@ fn structured_fields(
                 for i in ts..te - 1 {
                     if items[i].ch == delim && !blank(&items[i + 1]) {
                         if ts < i {
-                            out.push((ts, i, true));
+                            out.push((ts, i, SegMode::Normal));
                         }
-                        out.push((i, i + 1, false));
+                        out.push((i, i + 1, SegMode::Barrier));
                         ts = i + 1;
                     }
                 }
@@ -284,7 +597,7 @@ fn structured_fields(
         }
     }
     if ts < te {
-        out.push((ts, te, true));
+        out.push((ts, te, SegMode::Normal));
     }
 }
 
@@ -447,11 +760,29 @@ impl Layouter {
         // hard barrier. This is what stops a single Arabic word from dragging
         // a table's column separator — or a whole `ls` column — across the
         // screen, while still letting the text inside each field reorder.
-        let mut segments: Vec<(usize, usize, bool)> = Vec::new(); // (start, end, reorder)
+        let mut segments: Vec<(usize, usize, SegMode)> = Vec::new();
         {
             let n = self.items.len();
-            let is_barrier_char =
-                |it: &Item| crate::boxdraw::is_procedural(it.ch) || it.ch == '\t';
+            let is_barrier_at = |idx: usize| -> bool {
+                let it = &self.items[idx];
+                if it.ch == '\t' {
+                    return true;
+                }
+                if !crate::boxdraw::is_procedural(it.ch) {
+                    return false;
+                }
+                let prev = idx
+                    .checked_sub(1)
+                    .filter(|&p| self.items[p].marks.is_empty())
+                    .map(|p| self.items[p].ch);
+                let next = self
+                    .items
+                    .get(idx + 1)
+                    .filter(|nx| nx.marks.is_empty())
+                    .map(|nx| nx.ch);
+                !is_inline_quoted_box(it.ch, prev, next)
+            };
+            let is_prompt = |it: &Item| row.cells[it.cell].attrs.contains(Attrs::PROMPT);
             let mut i = 0;
             while i < n {
                 let it = &self.items[i];
@@ -464,15 +795,36 @@ impl Layouter {
                 } else {
                     0
                 };
-                if is_barrier_char(it) || blank_run >= 2 {
+                if is_barrier_at(i) || blank_run >= 2 {
                     let end = if blank_run >= 2 { i + blank_run } else { i + 1 };
-                    segments.push((i, end, false));
+                    segments.push((i, end, SegMode::Barrier));
                     i = end;
+                } else if is_prompt(it) {
+                    let start = i;
+                    while i < n && is_prompt(&self.items[i]) && !is_barrier_at(i) {
+                        if self.items[i].ch == ' ' && self.items[i].marks.is_empty() {
+                            let mut j = i;
+                            while j < n
+                                && is_prompt(&self.items[j])
+                                && self.items[j].ch == ' '
+                                && self.items[j].marks.is_empty()
+                            {
+                                j += 1;
+                            }
+                            if j - i >= 2 {
+                                break;
+                            }
+                            i = j;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    segments.push((start, i, SegMode::PromptLtr));
                 } else {
                     let start = i;
                     while i < n {
                         let it = &self.items[i];
-                        if is_barrier_char(it) {
+                        if is_barrier_at(i) || is_prompt(it) {
                             break;
                         }
                         if it.ch == ' ' && it.marks.is_empty() {
@@ -506,23 +858,23 @@ impl Layouter {
                         te -= 1;
                     }
                     if start < ts {
-                        segments.push((start, ts, false));
+                        segments.push((start, ts, SegMode::Barrier));
                     }
                     if ts < te {
                         if bidi_enabled && mode == BidiMode::Auto {
                             // The field opens a row or a pane: nothing but
                             // blanks back to the margin or a border.
                             // A row that continues a sentence has no line number.
-                            let leads = ctx.base.is_none() && self.items[..ts].iter().rev()
-                                .find(|it| !blank(it))
-                                .map_or(true, |it| is_barrier_char(it));
-                            structured_fields(&self.items, row, ts, te, leads, &mut segments);
+                            let leads = ctx.base.is_none() && (0..ts).rev()
+                                .find(|&k| !blank(&self.items[k]))
+                                .map_or(true, |k| is_barrier_at(k));
+                            structured_fields(&self.items, row, ts, te, leads, ctx.rtl_align, &mut segments);
                         } else {
-                            segments.push((ts, te, true));
+                            segments.push((ts, te, SegMode::Normal));
                         }
                     }
                     if te < i {
-                        segments.push((te, i, false));
+                        segments.push((te, i, SegMode::Barrier));
                     }
                 }
             }
@@ -537,73 +889,72 @@ impl Layouter {
         let last_end = self.items.len();
         // One blank at the end is an ordinary space; more is a barrier.
         let open_end = row.cells.len().min(cols) <= self.items.last().map_or(0, |it| it.cell + it.columns) + 1;
+        let mut prev_seg_was_gutter = false;
+        let used_cols: usize = self.items.iter().map(|it| it.columns).sum();
+        let pad = cols.saturating_sub(used_cols);
+        let eligible_shape = ctx.rtl_align && bidi_enabled && pad > 0;
+        let normal_seg = if eligible_shape {
+            rtl_align_target(&self.items, &segments, ctx.prev_left_aligned)
+        } else {
+            None
+        };
+        let aligned = normal_seg.is_some_and(|(ns, ne)| {
+            let base = self.prepare_bidi_text(ns, ne, SegMode::Normal, false, ctx, mode, bidi_enabled);
+            ParagraphBidiInfo::new(&self.text, base).paragraph_level.is_rtl()
+        });
+        if aligned {
+            for k in 0..pad {
+                let logical = cols - 1 - k;
+                out.visual_cells[k] = logical;
+                if logical < out.cell_to_column.len() {
+                    out.cell_to_column[logical] = k;
+                }
+            }
+            column = pad;
+            segments.reverse();
+        }
 
-        for (s, e, reorderable) in segments {
-            if !reorderable || !bidi_enabled {
-                // Barrier: strictly logical order, one item per its columns.
-                for i in s..e {
-                    let it = &self.items[i];
+        for (s, e, seg_mode) in segments {
+            if seg_mode == SegMode::Barrier || !bidi_enabled {
+                prev_seg_was_gutter = !aligned
+                    && seg_mode == SegMode::Barrier
+                    && e - s >= 2
+                    && self.items[s..e - 1].iter().all(|it| it.ch.is_ascii_digit())
+                    && self.items[e - 1].ch == ' '
+                    && self.items[e - 1].marks.is_empty()
+                    && e < self.items.len()
+                    && told_apart(row, self.items[s].cell, self.items[e].cell);
+                // Barrier: strictly logical order (reversed as a whole when
+                // right-aligning an indented or horizontal-rule RTL row).
+                let emit = |it: &Item, col: &mut usize, out: &mut RowLayout| {
                     for k in 0..it.columns {
-                        if column + k < cols {
-                            out.visual_cells[column + k] = it.cell + k;
+                        if *col + k < cols {
+                            out.visual_cells[*col + k] = it.cell + k;
                         }
                         if it.cell + k < out.cell_to_column.len() {
-                            out.cell_to_column[it.cell + k] = column + k;
+                            out.cell_to_column[it.cell + k] = *col + k;
                         }
                     }
-                    column += it.columns;
+                    *col += it.columns;
+                };
+                let start_col = column;
+                let idxs: Vec<usize> = if aligned {
+                    (s..e).rev().collect()
+                } else {
+                    (s..e).collect()
+                };
+                for &i in &idxs {
+                    emit(&self.items[i], &mut column, &mut out);
                 }
-                let idxs: Vec<usize> = (s..e).collect();
-                let start_col = column - idxs.iter().map(|&i| self.items[i].columns).sum::<usize>();
                 runs.push((idxs, false, start_col));
                 continue;
             }
+            let was_after_gutter = prev_seg_was_gutter;
+            prev_seg_was_gutter = false;
 
             // --- Bidi within the segment. The base level is a *policy*, not a
             // guess: see BidiMode.
-            self.text.clear();
-            let caret = self.caret.filter(|&i| i + 1 == e);
-            for i in s..caret.unwrap_or(e) {
-                self.items[i].bstart = self.text.len();
-                let it = &self.items[i];
-                self.text.push(it.ch);
-                for m in &it.marks {
-                    self.text.push(*m);
-                }
-            }
-            // The blank between two words may be what the row above left over.
-            // With another at the end of that row, the two separate columns.
-            let opens_row = s == 0 || (s == 1 && self.items[0].ch == ' ' && self.items[0].marks.is_empty()
-                && !ctx.pre.ends_with(' '));
-            let base = match mode {
-                BidiMode::Auto => match ctx.base {
-                    Some(rtl) if opens_row => Some(if rtl { Level::rtl() } else { Level::ltr() }),
-                    _ => auto_base(&self.text),
-                },
-                BidiMode::ForceLtr => Some(Level::ltr()),
-                BidiMode::ForceRtl => Some(Level::rtl()),
-            };
-            if let Some(i) = caret {
-                // More of what was typed last. After punctuation that is more
-                // of the Arabic when the sentence goes on, as after a comma,
-                // and otherwise more of the line: a closing quote ends it.
-                let spaced = self.items[i - 1].ch == ' ';
-                let mut typed = self.items[s..i].iter().rev().map(|it| it.ch).filter(|&ch| ch != ' ');
-                let mut last = typed.next();
-                if last == Some('،') || (spaced && matches!(last, Some('.' | ',' | ':' | '!' | '…'))) {
-                    last = typed.next().filter(|&ch| matches!(unicode_bidi::bidi_class(ch), BidiClass::R | BidiClass::AL)).or(last);
-                }
-                let next = match last.map(unicode_bidi::bidi_class) {
-                    Some(BidiClass::R | BidiClass::AL) => '\u{200F}',
-                    Some(BidiClass::EN) => '0',
-                    Some(BidiClass::AN) => '٠',
-                    Some(BidiClass::L) => '\u{200E}',
-                    _ if base.unwrap_or_else(|| ParagraphBidiInfo::new(&self.text, None).paragraph_level).is_rtl() => '\u{200F}',
-                    _ => '\u{200E}',
-                };
-                self.items[i].bstart = self.text.len();
-                self.text.push(next);
-            }
+            let base = self.prepare_bidi_text(s, e, seg_mode, was_after_gutter, ctx, mode, bidi_enabled);
             let info = ParagraphBidiInfo::new(&self.text, base);
             if e == last_end && open_end {
                 out.continues = Some(info.paragraph_level.is_rtl());
@@ -650,9 +1001,171 @@ impl Layouter {
 
         // --- 4. Shape and place.
         for (idxs, rtl, start) in &runs {
-            self.shape_run(idxs, *rtl, *start, row, fonts, &mut out);
+            self.shape_run(idxs, *rtl, *start, aligned, row, fonts, &mut out);
         }
         out
+    }
+
+    /// Populate `self.text` and item byte offsets for segment `s..e`,
+    /// returning the resolved base direction policy.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_bidi_text(
+        &mut self,
+        s: usize,
+        e: usize,
+        seg_mode: SegMode,
+        was_after_gutter: bool,
+        ctx: RowContext<'_>,
+        mode: BidiMode,
+        bidi_enabled: bool,
+    ) -> Option<Level> {
+        self.text.clear();
+        let caret = self.caret.filter(|&i| i + 1 == e);
+        let text_end = caret.unwrap_or(e);
+        // The blank between two words may be what the row above left over.
+        // With another at the end of that row, the two separate columns.
+        let opens_row = s == 0 || (s == 1 && self.items[0].ch == ' ' && self.items[0].marks.is_empty()
+            && !ctx.pre.ends_with(' '));
+        let blank = |it: &Item| it.ch == ' ' && it.marks.is_empty();
+        let is_barrier_at = |idx: usize| -> bool {
+            let it = &self.items[idx];
+            if it.ch == '\t' {
+                return true;
+            }
+            if !crate::boxdraw::is_procedural(it.ch) {
+                return false;
+            }
+            let prev = idx
+                .checked_sub(1)
+                .filter(|&p| self.items[p].marks.is_empty())
+                .map(|p| self.items[p].ch);
+            let next = self
+                .items
+                .get(idx + 1)
+                .filter(|nx| nx.marks.is_empty())
+                .map(|nx| nx.ch);
+            !is_inline_quoted_box(it.ch, prev, next)
+        };
+        let leads = ctx.base.is_none()
+            && (was_after_gutter
+                || (0..s).rev().find(|&k| !blank(&self.items[k])).is_none_or(is_barrier_at));
+        // UAX #9 HL1+HL3: for a leading technical prefix followed by an
+        // RTL-resolving remainder, resolve base direction on the remainder
+        // and isolate the prefix with draw-time LRI…PDI (leaving its
+        // trailing space outside so it participates in RTL flow). Never
+        // mutates grid cells or clipboard text.
+        let mut prefix_len = 0usize;
+        if ctx.rtl_align
+            && seg_mode == SegMode::Normal
+            && bidi_enabled
+            && mode == BidiMode::Auto
+            && leads
+            && s < text_end
+            && self.items[s..text_end].iter().any(|it| is_rtl_char(it.ch))
+        {
+            let slice = &self.items[s..text_end];
+            let ch = |i: usize| slice.get(i).filter(|it| it.marks.is_empty()).map(|it| it.ch);
+            let rtl_at = |i: usize| slice.get(i).is_some_and(|it| is_rtl_char(it.ch));
+            prefix_len = leading_prefix_len(&ch, slice.len(), &rtl_at);
+        }
+        let base = if seg_mode == SegMode::PromptLtr {
+            for i in s..text_end {
+                self.items[i].bstart = self.text.len();
+                let it = &self.items[i];
+                self.text.push(it.ch);
+                for m in &it.marks {
+                    self.text.push(*m);
+                }
+            }
+            Some(Level::ltr())
+        } else if prefix_len > 0 {
+            // Build remainder first to resolve paragraph direction (HL1).
+            for i in s + prefix_len..text_end {
+                let it = &self.items[i];
+                self.text.push(it.ch);
+                for m in &it.marks {
+                    self.text.push(*m);
+                }
+            }
+            let rem_base = auto_base(&self.text);
+            let rem_rtl = ParagraphBidiInfo::new(&self.text, rem_base).paragraph_level.is_rtl();
+            self.text.clear();
+            if rem_rtl {
+                // Wrap prefix (excluding trailing space) in LRI…PDI (HL3).
+                let mut iso_end = s + prefix_len;
+                while iso_end > s && blank(&self.items[iso_end - 1]) {
+                    iso_end -= 1;
+                }
+                self.text.push('\u{2066}');
+                for i in s..iso_end {
+                    self.items[i].bstart = self.text.len();
+                    let it = &self.items[i];
+                    self.text.push(it.ch);
+                    for m in &it.marks {
+                        self.text.push(*m);
+                    }
+                }
+                self.text.push('\u{2069}');
+                for i in iso_end..text_end {
+                    self.items[i].bstart = self.text.len();
+                    let it = &self.items[i];
+                    self.text.push(it.ch);
+                    for m in &it.marks {
+                        self.text.push(*m);
+                    }
+                }
+                Some(Level::rtl())
+            } else {
+                for i in s..text_end {
+                    self.items[i].bstart = self.text.len();
+                    let it = &self.items[i];
+                    self.text.push(it.ch);
+                    for m in &it.marks {
+                        self.text.push(*m);
+                    }
+                }
+                Some(Level::ltr())
+            }
+        } else {
+            for i in s..text_end {
+                self.items[i].bstart = self.text.len();
+                let it = &self.items[i];
+                self.text.push(it.ch);
+                for m in &it.marks {
+                    self.text.push(*m);
+                }
+            }
+            match mode {
+                BidiMode::Auto => match ctx.base {
+                    Some(rtl) if opens_row => Some(if rtl { Level::rtl() } else { Level::ltr() }),
+                    _ => auto_base(&self.text),
+                },
+                BidiMode::ForceLtr => Some(Level::ltr()),
+                BidiMode::ForceRtl => Some(Level::rtl()),
+            }
+        };
+        if let Some(i) = caret {
+            // More of what was typed last. After punctuation that is more
+            // of the Arabic when the sentence goes on, as after a comma,
+            // and otherwise more of the line: a closing quote ends it.
+            let spaced = self.items[i - 1].ch == ' ';
+            let mut typed = self.items[s..i].iter().rev().map(|it| it.ch).filter(|&ch| ch != ' ');
+            let mut last = typed.next();
+            if last == Some('،') || (spaced && matches!(last, Some('.' | ',' | ':' | '!' | '…'))) {
+                last = typed.next().filter(|&ch| matches!(unicode_bidi::bidi_class(ch), BidiClass::R | BidiClass::AL)).or(last);
+            }
+            let next = match last.map(unicode_bidi::bidi_class) {
+                Some(BidiClass::R | BidiClass::AL) => '\u{200F}',
+                Some(BidiClass::EN) => '0',
+                Some(BidiClass::AN) => '٠',
+                Some(BidiClass::L) => '\u{200E}',
+                _ if base.unwrap_or_else(|| ParagraphBidiInfo::new(&self.text, None).paragraph_level).is_rtl() => '\u{200F}',
+                _ => '\u{200E}',
+            };
+            self.items[i].bstart = self.text.len();
+            self.text.push(next);
+        }
+        base
     }
 
     /// Shape one run and place its glyphs, starting at column `start`.
@@ -661,11 +1174,13 @@ impl Layouter {
     /// order and emits glyphs already reversed for a right-to-left buffer, so
     /// the characters must not be pre-reversed here. Only the order of the
     /// groups across the screen flips for RTL.
+    #[allow(clippy::too_many_arguments)]
     fn shape_run(
         &mut self,
         idxs: &[usize],
         rtl: bool,
         start: usize,
+        aligned: bool,
         row: &Row,
         fonts: &mut Fonts,
         out: &mut RowLayout,
@@ -992,7 +1507,7 @@ impl Layouter {
                 let parted = n == g.items.len() && next.is_some_and(|it| !out.is_rtl(it.cell) && it.ch != ' ');
                 if parted { 0 } else { n }
             });
-            let shift = self.place_words(&groups[from..to], extra, closing > 0, row, cell_w, room, out);
+            let shift = self.place_words(&groups[from..to], extra, closing > 0, aligned, row, cell_w, room, out);
             if closing > 0 && shift > 0.0 {
                 let g = after.unwrap();
                 let cells: Vec<usize> = g.items[..closing].iter().map(|&i| self.items[i].cell).collect();
@@ -1004,6 +1519,16 @@ impl Layouter {
                     out.edges[col] = col as f32 * cell_w + shift;
                     if let Some(slot) = out.drawn.get_mut(col) {
                         *slot = (out.edges[col], cell_w);
+                    }
+                    if aligned
+                        && col > 0
+                        && self
+                            .caret
+                            .is_some_and(|ci| self.items[ci].cell == out.cell_at(col - 1))
+                    {
+                        if let Some(slot) = out.drawn.get_mut(col - 1) {
+                            *slot = ((out.edges[col] - cell_w).max(0.0), cell_w);
+                        }
                     }
                 }
                 if closing == g.items.len() {
@@ -1047,6 +1572,7 @@ impl Layouter {
         groups: &[Group],
         extra: f32,
         pulls: bool,
+        aligned: bool,
         row: &Row,
         cell_w: f32,
         room: (f32, f32),
@@ -1078,9 +1604,11 @@ impl Layouter {
         // touches, as in تقرير.pdf. A blank beside it is one more space.
         let spaces = groups.iter().filter(|g| self.is_space(g)).count() as f32;
         let before = if start > 0 && blank(start - 1) { 1.0 } else { 0.0 };
-        let after = if end < cols && blank(end) { 1.0 } else { 0.0 };
-        // Two blanks end a field, and so does the end of the row.
-        let ends_field = end < cols && (end..cols.min(end + 2)).all(blank);
+        let indent_right = aligned && end < cols && (end..cols).all(blank);
+        let after = if end < cols && blank(end) && !indent_right { 1.0 } else { 0.0 };
+        // Two blanks end a field, and so does the end of the row. Right-side
+        // blanks on a right-aligned row are leading indentation, not end-of-field.
+        let ends_field = !aligned && end < cols && (end..cols.min(end + 2)).all(blank);
 
         // The text stays beside the cursor on its left.
         let typing = start > 0 && self.caret.is_some_and(|i| self.items[i].cell == out.cell_at(start - 1));
@@ -1096,8 +1624,8 @@ impl Layouter {
             let rest = slack - share * shares;
             let (takes_left, takes_right) = (before > 0.0 || (start == 0 && after == 0.0), after > 0.0);
             let rest_left = match (takes_left, takes_right) {
-                _ if ends_field || typing => 0.0,
-                _ if pulls => rest,
+                _ if ends_field || (typing && !aligned) => 0.0,
+                _ if pulls || (aligned && takes_left) => rest,
                 (true, false) => rest,
                 (false, true) => 0.0,
                 _ => rest * 0.5,
@@ -1127,8 +1655,13 @@ impl Layouter {
             out.edges = (0..=cols).map(|c| c as f32 * cell_w).collect();
             out.drawn = (0..cols).map(|c| (c as f32 * cell_w, cell_w)).collect();
         }
+        let text_left = x;
         if shift > 0.0 {
             out.edges[start] = left + shift;
+        }
+        if aligned && typing && slack >= 0.0 && start > 0 {
+            out.edges[start] = text_left;
+            out.drawn[start - 1] = ((text_left - cell_w).max(0.0), cell_w);
         }
         for g in groups {
             let space = self.is_space(g);
@@ -1226,3 +1759,65 @@ fn fit_separator(fonts: &Fonts, font: usize, glyph: u16, px: f32, pen: f32) -> O
 
 /// How far marks may reach into a neighbouring row, as a share of the row.
 const MARK_SPILL: f32 = 0.2;
+
+/// Return the `(start, end)` item range of the single reorderable segment when
+/// `segments` is eligible for `rtl_align`:
+/// - one standalone normal segment,
+/// - optionally preceded by blank-only leading indentation,
+/// - or flanked by decorative horizontal-line borders (`─`, `━`, `═` and spaces).
+///
+/// Rejects multi-column spaced tables, vertical pipes, corners/tees, tabs, and
+/// stray trailing rule gutters.
+fn rtl_align_target(
+    items: &[Item],
+    segments: &[(usize, usize, SegMode)],
+    prev_left_aligned: bool,
+) -> Option<(usize, usize)> {
+    let is_blank = |it: &Item| it.ch == ' ' && it.marks.is_empty();
+    let is_horiz_rule = |it: &Item| matches!(it.ch, '─' | '━' | '═') && it.marks.is_empty();
+    let mut normal_idx: Option<usize> = None;
+    let mut has_leading_rule = false;
+    let mut has_trailing_rule = false;
+
+    for (idx, &(s, e, seg_mode)) in segments.iter().enumerate() {
+        match seg_mode {
+            SegMode::PromptLtr => return None,
+            SegMode::Normal => {
+                if normal_idx.replace(idx).is_some() {
+                    return None;
+                }
+                continue;
+            }
+            SegMode::Barrier => {}
+        }
+        let seg = &items[s..e];
+        if !seg.iter().all(|it| is_blank(it) || is_horiz_rule(it)) {
+            return None;
+        }
+        if seg.iter().any(is_horiz_rule) {
+            if normal_idx.is_none() {
+                has_leading_rule = true;
+            } else {
+                has_trailing_rule = true;
+            }
+        }
+    }
+
+    let ni = normal_idx?;
+    let has_leading_indent = ni > 0 && segments[..ni].iter().all(|&(s, e, _)| items[s..e].iter().all(is_blank));
+    if prev_left_aligned && has_leading_indent && !has_leading_rule && !has_trailing_rule {
+        return None;
+    }
+    let has_trailing = ni + 1 < segments.len();
+    if has_trailing && !has_trailing_rule {
+        return None;
+    }
+    // Reject trailing-only rules separated by >= 2 spaces (looks like a gutter).
+    if has_trailing_rule && !has_leading_rule
+        && segments[ni + 1..].iter().any(|&(s, e, _)| e - s >= 2 && items[s..e].iter().all(is_blank))
+    {
+        return None;
+    }
+    let (s, e, _) = segments[ni];
+    Some((s, e))
+}

@@ -828,3 +828,158 @@ fn an_image_command_cut_short_does_not_eat_the_next_sequence() {
         assert_eq!(t.grid.screen.rows[0].cells[0].fg, Color::Indexed(1));
     }
 }
+
+#[test]
+fn osc_133_a_to_b_stamps_prompt_attr_and_preserves_cell_size() {
+    assert_eq!(std::mem::size_of::<alef_term::grid::Cell>(), 24);
+    let t = run(2, 40, "\x1b]133;A\x07\x1b[32muser@host\x1b[0m ~ % \x1b]133;B\x07مرحبا");
+    let row = &t.grid.screen.rows[0];
+    let prompt_len = "user@host ~ % ".chars().count();
+    for (c, cell) in row.cells.iter().enumerate().take(prompt_len) {
+        assert!(cell.attrs.contains(Attrs::PROMPT), "cell {c} ({:?}) should have PROMPT", cell.ch);
+    }
+    for (c, cell) in row.cells.iter().enumerate().skip(prompt_len).take(5) {
+        assert!(!cell.attrs.contains(Attrs::PROMPT), "cell {c} ({:?}) should not have PROMPT", cell.ch);
+    }
+}
+
+#[test]
+fn osc_133_a_without_b_never_stamps_prompt_attr() {
+    let t = run(2, 40, "\x1b]133;A\x07$ مرحبا");
+    assert!(t.grid.screen.rows[0].cells.iter().all(|c| !c.attrs.contains(Attrs::PROMPT)));
+}
+
+#[test]
+fn osc_133_prompt_attr_survives_retire_and_reflow_and_clears_on_erase() {
+    let mut t = Terminal::new(3, 40, 20);
+    let mut vt = Vt::new();
+    vt.feed(&mut t, "\x1b]133;A\x07user@host ~ % \x1b]133;B\x07مرحبا\r\nline1\r\nline2\r\nline3\r\n".as_bytes());
+    let prompt_len = "user@host ~ % ".chars().count();
+    assert_eq!(t.grid.scrollback.len(), 2);
+    for (c, cell) in t.grid.scrollback[0].cells.iter().enumerate().take(prompt_len) {
+        assert!(cell.attrs.contains(Attrs::PROMPT), "scrollback cell {c}");
+    }
+    assert!(!t.grid.scrollback[0].cells[prompt_len].attrs.contains(Attrs::PROMPT));
+
+    // Reflow wider and narrower while keeping PROMPT on exact cells.
+    t.resize(3, 25);
+    let sb_row = &t.grid.scrollback[0];
+    for (c, cell) in sb_row.cells.iter().enumerate().take(prompt_len) {
+        assert!(cell.attrs.contains(Attrs::PROMPT), "reflowed cell {c}");
+    }
+    assert!(!sb_row.cells[prompt_len].attrs.contains(Attrs::PROMPT));
+
+    // Clearing a prompt line with \r\x1b[K clears PROMPT bits cleanly.
+    vt.feed(&mut t, "\x1b]133;A\x07$ \x1b]133;B\x07\r\x1b[K".as_bytes());
+    let cur = t.grid.screen.cursor.row;
+    assert!(t.grid.screen.rows[cur].cells.iter().all(|c| !c.attrs.contains(Attrs::PROMPT)));
+}
+
+#[test]
+fn osc_133_multiline_prompt_stamps_both_lines() {
+    let t = run(4, 30, "\x1b]133;A\x07top line\r\n❯ \x1b]133;B\x07مرحبا");
+    for (c, cell) in t.grid.screen.rows[0].cells.iter().enumerate().take(30) {
+        assert!(cell.attrs.contains(Attrs::PROMPT), "line 0 col {c}");
+    }
+    assert!(t.grid.screen.rows[1].cells[0].attrs.contains(Attrs::PROMPT));
+    assert!(t.grid.screen.rows[1].cells[1].attrs.contains(Attrs::PROMPT));
+    assert!(!t.grid.screen.rows[1].cells[2].attrs.contains(Attrs::PROMPT));
+}
+
+#[test]
+fn osc_133_b_without_a_malformed_and_too_many_lines_are_ignored() {
+    // B without A
+    let t = run(2, 20, "hello\x1b]133;B\x07world");
+    assert!(t.grid.screen.rows[0].cells.iter().all(|c| !c.attrs.contains(Attrs::PROMPT)));
+
+    // Malformed subcommand (AX / BX)
+    let t = run(2, 20, "\x1b]133;AX\x07hello\x1b]133;BX\x07");
+    assert!(t.grid.screen.rows[0].cells.iter().all(|c| !c.attrs.contains(Attrs::PROMPT)));
+
+    // >8 lines between A and B ignored safely
+    let mut t = Terminal::new(12, 20, 20);
+    let mut vt = Vt::new();
+    vt.feed(&mut t, b"\x1b]133;A\x07start");
+    for _ in 0..9 {
+        vt.feed(&mut t, b"\r\nline");
+    }
+    vt.feed(&mut t, b"\x1b]133;B\x07after");
+    for (r, row) in t.grid.screen.rows.iter().enumerate().take(12) {
+        assert!(row.cells.iter().all(|c| !c.attrs.contains(Attrs::PROMPT)), "row {r}");
+    }
+
+    // C, D, and enter_alt_screen clear pending prompt_start
+    for cancel in ["\x1b]133;C\x07", "\x1b]133;D;0\x07", "\x1b[?1049h"] {
+        let t = run(2, 20, &format!("\x1b]133;A\x07$ {cancel}out\x1b]133;B\x07"));
+        assert!(t.grid.screen.rows[0].cells.iter().all(|c| !c.attrs.contains(Attrs::PROMPT)), "cancel {cancel:?}");
+    }
+
+    // Secondary prompt kinds (k=r / k=c / k=s) do not pollute jump-to-prompt list, but bare A and k=i do.
+    let mut t = run(
+        5,
+        20,
+        "\x1b]133;A\x07$ \x1b]133;B\x07\r\n\x1b]133;A;k=i\x07$ \x1b]133;B\x07\r\n\x1b]133;A;k=r\x07r\x1b]133;B\x07\r\n\x1b]133;A;k=c\x07> \x1b]133;B\x07\r\n\x1b]133;A;k=s\x07: \x1b]133;B\x07",
+    );
+    assert_eq!(t.prompt_lines(), &[0, 1]);
+    assert!(t.grid.screen.rows[2].cells[0].attrs.contains(Attrs::PROMPT));
+    assert!(t.grid.screen.rows[3].cells[0].attrs.contains(Attrs::PROMPT));
+    assert!(t.grid.screen.rows[4].cells[0].attrs.contains(Attrs::PROMPT));
+}
+
+#[test]
+fn osc_133_prompt_redraw_after_sigwinch_and_ctrl_l_keeps_prompt_attr() {
+    let mut t = Terminal::new(6, 60, 20);
+    let mut vt = Vt::new();
+    let prompt = "(base) user@host ~ % ";
+    let prompt_len = prompt.chars().count();
+
+    // Initial prompt draw with OSC 133;A .. 133;B.
+    vt.feed(&mut t, format!("\x1b]133;A\x07{prompt}\x1b]133;B\x07").as_bytes());
+    // Move down so Ctrl+L jumps UP to row 0 (testing end_line < previous active line).
+    vt.feed(&mut t, b"\r\n\r\n");
+
+    // Simulate SIGWINCH reflow + ZLE redraw without re-emitting 133;A.
+    t.resize(6, 48);
+    vt.feed(
+        &mut t,
+        format!("\r\r\x1b[0m\x1b[27m\x1b[24m\x1b[J{prompt}\x1b]133;B\x1b\\مرحبا").as_bytes(),
+    );
+    let r = t.grid.screen.cursor.row;
+    for (c, cell) in t.grid.screen.rows[r].cells.iter().enumerate().take(prompt_len) {
+        assert!(cell.attrs.contains(Attrs::PROMPT), "SIGWINCH prompt cell {c} lost PROMPT");
+    }
+    assert!(!t.grid.screen.rows[r].cells[prompt_len].attrs.contains(Attrs::PROMPT));
+
+    // Simulate Ctrl+L (CSI H CSI 2J + redraw + 133;B without 133;A).
+    vt.feed(
+        &mut t,
+        format!("\x1b[H\x1b[2J\x1b[0m\x1b[27m\x1b[24m\x1b[J{prompt}\x1b]133;B\x1b\\سلام").as_bytes(),
+    );
+    for (c, cell) in t.grid.screen.rows[0].cells.iter().enumerate().take(prompt_len) {
+        assert!(cell.attrs.contains(Attrs::PROMPT), "Ctrl+L prompt cell {c} lost PROMPT");
+    }
+    assert!(!t.grid.screen.rows[0].cells[prompt_len].attrs.contains(Attrs::PROMPT));
+
+    // Multiline redraw with CSI J before line 0 stamps both lines.
+    vt.feed(
+        &mut t,
+        "\x1b[H\x1b[2J\x1b[Jtop line\r\n❯ \x1b]133;B\x1b\\نص".as_bytes(),
+    );
+    for (c, cell) in t.grid.screen.rows[0].cells.iter().enumerate().take(48) {
+        assert!(cell.attrs.contains(Attrs::PROMPT), "multiline redraw line 0 col {c}");
+    }
+    assert!(t.grid.screen.rows[1].cells[0].attrs.contains(Attrs::PROMPT));
+    assert!(t.grid.screen.rows[1].cells[1].attrs.contains(Attrs::PROMPT));
+    assert!(!t.grid.screen.rows[1].cells[2].attrs.contains(Attrs::PROMPT));
+
+    // 133;C ends the prompt phase so a stray 133;B without A never stamps output.
+    vt.feed(&mut t, b"\x1b]133;C\x1b\\\r\n\r\x1b[Jprogram output\x1b]133;B\x1b\\");
+    let out_row = t.grid.screen.cursor.row;
+    assert!(
+        t.grid.screen.rows[out_row]
+            .cells
+            .iter()
+            .all(|c| !c.attrs.contains(Attrs::PROMPT)),
+        "stray 133;B after 133;C must not stamp output"
+    );
+}

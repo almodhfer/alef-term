@@ -49,6 +49,7 @@ impl Pane {
         renderer.pad_x = cfg.padding_x;
         renderer.pad_y = cfg.padding_y;
         renderer.minimum_contrast = cfg.minimum_contrast;
+        renderer.rtl_align = cfg.rtl_align;
         let mut term = Terminal::new(cfg.rows, cfg.cols, cfg.scrollback);
         term.set_palette(cfg.palette.clone());
         term.bidi_mode = cfg.bidi_mode;
@@ -507,6 +508,7 @@ impl Pane {
         self.set_display_scale(self.scale);
         self.renderer.invalidate_layouts();
         self.renderer.minimum_contrast = cfg.minimum_contrast;
+        self.renderer.rtl_align = cfg.rtl_align;
         self.atlas_generation = u64::MAX;
         self.term.bidi_mode = cfg.bidi_mode;
         self.term.grid.max_scrollback = cfg.scrollback;

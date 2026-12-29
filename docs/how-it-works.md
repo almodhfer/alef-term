@@ -87,10 +87,21 @@ that the phrases on either side of `README` stay in sentence order; the English
 word itself still reads left-to-right. Table separators and multiple-space
 column gutters stay fixed. Common shell prefixes (`$`, `%`, `#`, `>`, `❯`,
 `➜`) and path-like first tokens retain an LTR base, and so does a field with
-more Latin letters than Arabic ones: an English sentence that merely opens
-with an Arabic word stays left-to-right. An editor's line number stays in its
-gutter, and a delimited record such as `903,عنوان,مؤلف,2014` keeps its columns
-in order, each reordering inside itself. A sentence that wraps keeps its
+more Latin prose letters than Arabic ones: an English sentence that merely opens
+with an Arabic word stays left-to-right, while technical syntax tokens
+(keyboard shortcuts, CLI flags, paths, URLs, env assignments) do not count as
+Latin prose so they do not flip Arabic sentences to LTR. An editor's line
+number stays in its gutter, leading ISO timestamps (including comma fractional
+seconds), machine bracket tags (any ASCII tag right after a timestamp, standard
+log severity levels such as `[WARN]`, or git commit tags such as
+`[main a3f9c21]`), and full 40/64-char mixed hex digests are pinned on the left
+by default so timestamp and tag columns stay straight with surrounding English
+log lines while the Arabic message reorders beside them (and when `rtl_align`
+is enabled, they stay inside the single segment with draw-time `LRI…PDI`
+isolation so the prefix sits intact LTR at the right start of the line), and a
+delimited record such as
+`903,عنوان,مؤلف,2014` keeps its columns in order, each reordering inside itself.
+A sentence that wraps keeps its
 direction on the following rows, whichever language they start with. This is a terminal policy
 on top of the [Unicode Bidirectional Algorithm](https://www.unicode.org/reports/tr9/),
 not an attempt to parse every shell or programming language. For ambiguous

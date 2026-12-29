@@ -37,6 +37,7 @@ fn main() -> anyhow::Result<()> {
     let mut scale: Option<f32> = None;
     let mut size = 17.0f32;
     let mut mode = BidiMode::default();
+    let mut rtl_align = false;
     let mut dpi = 1.0f32;
     let mut theme = default_theme();
     let mut highlights = false;
@@ -50,6 +51,7 @@ fn main() -> anyhow::Result<()> {
             "--rtl" => mode = BidiMode::ForceRtl,
             "--auto" => mode = BidiMode::Auto,
             "--ltr" => mode = BidiMode::ForceLtr,
+            "--rtl-align" => rtl_align = true,
             "--dpi" => dpi = args.next().and_then(|v| v.parse().ok()).unwrap_or(1.0),
             "--theme" => {
                 let name = args.next().unwrap_or_default();
@@ -87,6 +89,7 @@ fn main() -> anyhow::Result<()> {
 
     let mut renderer = Renderer::new();
     renderer.minimum_contrast = minimum_contrast;
+    renderer.rtl_align = rtl_align;
     renderer.pad_x *= dpi;
     renderer.pad_y *= dpi;
     let w = (cols as f32 * fonts.cell_w).ceil() as usize + 2 * renderer.pad_x as usize;

@@ -28,6 +28,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<(Config, Command)
             "--theme" => file.theme = Some(value()?),
             "--renderer" => file.renderer = Some(value()?),
             "--bidi-mode" => file.bidi_mode = Some(value()?),
+            "--rtl-align" => file.rtl_align = Some(true),
             "--working-directory" | "-d" => file.working_directory = Some(value()?),
             "--exec" | "-e" => startup = Some(format!("{}\n", value()?)),
             "--size" => {
