@@ -1,0 +1,72 @@
+# Build the Linux packages (deb, rpm, Arch) and check that they install and
+# start. A release calls this; it also runs on pull requests that change how the
+# packages are made, so a mistake shows up before a version is tagged.
+name: Linux packages
+
+on:
+  workflow_call:
+  pull_request:
+    paths:
+      - .github/workflows/packages.yml
+      - .github/workflows/release.yml
+      - Cargo.toml
+      - Cargo.lock
+      - packaging/**
+      - scripts/package-arch.sh
+      - scripts/stage-linux.sh
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # Native builds on both architectures: GitHub's ARM64 runners are free for
+    # public repositories, so no cross-compiling or QEMU is needed.
+    strategy:
+      # One architecture failing must not cancel the other.
+      fail-fast: false
+      matrix:
+        # An older Ubuntu, so the executable runs on older C libraries too.
+        runner: [ubuntu-22.04, ubuntu-22.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - run: sh scripts/stage-linux.sh
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb
+      - run: cargo install --locked cargo-generate-rpm
+      - name: Package
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dpkg-dev zstd xvfb xauth
+          cargo deb --no-build
+          cargo generate-rpm
+          sh scripts/package-arch.sh
+          mkdir dist
+          cp target/debian/*.deb target/generate-rpm/*.rpm target/linux/*.pkg.tar.zst dist/
+      # `kill` fails when Alef has already stopped, and that fails the step.
+      - name: Install the deb and start Alef
+        run: |
+          sudo apt-get install -y --no-install-recommends ./dist/*.deb
+          alef-term --version
+          xvfb-run -a sh -c 'alef-term & pid=$!; sleep 10; kill $pid'
+      # Not for a release: it depends on Fedora's servers.
+      - name: Install the rpm on Fedora and start Alef
+        if: github.event_name == 'pull_request'
+        run: |
+          docker run --rm -v "$PWD/dist:/dist:ro" fedora:latest sh -ec '
+            dnf install -y -q /dist/*.rpm xorg-x11-server-Xvfb
+            alef-term --version
+            Xvfb :9 >/dev/null 2>&1 &
+            sleep 2
+            DISPLAY=:9 alef-term & pid=$!
+            sleep 10
+            kill $pid'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-${{ matrix.runner }}
+          path: dist/*
