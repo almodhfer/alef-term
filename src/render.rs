@@ -519,7 +519,7 @@ impl Renderer {
         let blank = crate::grid::Cell::default();
         // Direction of the sentence running into the next row, when one does.
         let mut continues = direction_above(&term.grid, top + first, cols);
-        let mut prev_left_aligned = if self.rtl_align && !in_alt {
+        let mut in_left_prompt = if self.rtl_align && !in_alt {
             left_aligned_above(&term.grid, top + first, cols)
         } else {
             false
@@ -530,7 +530,7 @@ impl Renderer {
                 if ri >= 0 {
                     keys.push(0);
                 }
-                prev_left_aligned = false;
+                in_left_prompt = false;
                 continue;
             };
 
@@ -567,8 +567,9 @@ impl Renderer {
             let row_has_image = abs >= 0 && term.images.iter().any(|p| {
                 p.on_alt == in_alt && session_line >= p.line && session_line < p.line + p.rows(cell_h)
             });
+            let wrapped_ltr = abs > 0 && term.grid.runs_on(abs - 1) && base == Some(false);
             let rtl_align = self.rtl_align && !in_alt && !row_has_image;
-            let row_prev_left = if rtl_align { prev_left_aligned } else { false };
+            let row_prev_left = rtl_align && (in_left_prompt || wrapped_ltr);
             let key = layout_key(
                 row,
                 cols,
@@ -605,14 +606,8 @@ impl Renderer {
             if term.grid.runs_on(abs) {
                 continues = layout.continues;
             }
-            if self.rtl_align && !in_alt {
-                if row_is_blank(row, cols) {
-                    prev_left_aligned = false;
-                } else {
-                    prev_left_aligned = row_starts_left_prompt(row, cols)
-                        || (term.grid.runs_on(abs) && layout.continues == Some(false))
-                        || (prev_left_aligned && row_is_indented(row, cols));
-                }
+            if self.rtl_align && !in_alt && !row_is_blank(row, cols) && !row_is_indented(row, cols) {
+                in_left_prompt = row_starts_left_prompt(row, cols);
             }
             let y = grid_top + (ri as f32 + frac) * cell_h;
 
@@ -1236,8 +1231,6 @@ fn row_tail(row: &crate::grid::Row, cols: usize) -> String {
     out.into_iter().collect()
 }
 
-/// Direction of the sentence that runs into line `abs` from the rows above it,
-/// for the first row drawn; the rows below follow from their neighbours.
 /// Whether `row` consists solely of blank cells within `cols`.
 fn row_is_blank(row: &crate::grid::Row, cols: usize) -> bool {
     row.cells.iter().take(cols).all(|c| c.ch == ' ' && c.marks().is_empty())
@@ -1264,24 +1257,25 @@ fn row_is_indented(row: &crate::grid::Row, cols: usize) -> bool {
             .is_some_and(|c| c.ch == ' ' && c.marks().is_empty())
 }
 
-/// Seed `prev_left_aligned` for row `first` by scanning upward to the nearest
-/// blank row (bounded to 16 rows).
+/// Seed `in_left_prompt` for row `first` by scanning upward past blank and
+/// indented rows (bounded to 256 rows) to the opening non-indented row of the
+/// current block, matching the forward draw-loop state regardless of scroll.
 fn left_aligned_above(grid: &crate::grid::Grid, first: isize, cols: usize) -> bool {
-    let mut above = Vec::new();
-    for back in 1..=16isize {
-        let Some(row) = grid.line(first - back) else { break };
-        if row_is_blank(row, cols) {
-            break;
+    const MAX_PROMPT_LOOKBACK: isize = 256;
+    for back in 1..=MAX_PROMPT_LOOKBACK {
+        let Some(row) = grid.line(first - back) else {
+            return false;
+        };
+        if row_is_blank(row, cols) || row_is_indented(row, cols) {
+            continue;
         }
-        above.push(row);
+        return row_starts_left_prompt(row, cols);
     }
-    let mut prev = false;
-    for row in above.into_iter().rev() {
-        prev = row_starts_left_prompt(row, cols) || (prev && row_is_indented(row, cols));
-    }
-    prev
+    false
 }
 
+/// Direction of the sentence that runs into line `abs` from the rows above it,
+/// for the first row drawn; the rows below follow from their neighbours.
 fn direction_above(grid: &crate::grid::Grid, abs: isize, cols: usize) -> Option<bool> {
     /// Far enough for any sentence, and a bound on one endless line of data.
     const MAX_ROWS: isize = 50;
