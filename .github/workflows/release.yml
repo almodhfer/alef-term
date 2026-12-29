@@ -57,40 +57,13 @@ jobs:
           path: alef-term-*.tar.gz
 
   linux-packages:
-    # Native builds on both architectures: GitHub's ARM64 runners are free for
-    # public repositories, so no cross-compiling or QEMU is needed.
-    strategy:
-      matrix:
-        runner: [ubuntu-22.04, ubuntu-22.04-arm]
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --locked
-      - run: sh scripts/stage-linux.sh
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-deb
-      - run: cargo install --locked cargo-generate-rpm
-      - name: Package
-        run: |
-          command -v zstd >/dev/null && command -v dpkg-shlibdeps >/dev/null || {
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends dpkg-dev zstd
-          }
-          cargo deb --no-build
-          cargo generate-rpm
-          sh scripts/package-arch.sh
-          mkdir dist
-          cp target/debian/*.deb target/generate-rpm/*.rpm target/linux/*.pkg.tar.zst dist/
-      - uses: actions/upload-artifact@v4
-        with:
-          name: packages-${{ matrix.runner }}
-          path: dist/*
+    uses: ./.github/workflows/packages.yml
 
+  # Publish even when a Linux package fails: the Mac app and the plain Linux
+  # download must not wait for it. The release then lacks that package.
   release:
     needs: [macos, linux, linux-packages]
+    if: ${{ !cancelled() && needs.macos.result == 'success' && needs.linux.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -110,6 +83,8 @@ jobs:
   # token that can write to almodhfer/homebrew-tap.
   homebrew:
     needs: release
+    # Without this, a failed Linux package would skip this job too.
+    if: ${{ !cancelled() && needs.release.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
