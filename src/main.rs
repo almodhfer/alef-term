@@ -18,6 +18,7 @@ Options:
   --line-height <1..2>          line spacing multiplier (default 1)
   --bidi-mode <auto|ltr|rtl>     text direction (default auto)
   --rtl-align                   right-align standalone RTL lines
+  --rtl-tables <off|align|mirror> closed RTL box-drawing tables (default off)
   --size <cols>x<rows>          initial grid size (default 96x28)
   --working-directory, -d <path> starting folder
   --exec, -e <cmd>             run a command in the first session

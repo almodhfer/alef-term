@@ -12,6 +12,7 @@ padding_x = 12             # logical pixels; follows Retina/display scaling
 padding_y = 10
 bidi_mode = "auto"         # auto | ltr | rtl; Cmd R cycles while running
 rtl_align = false          # right-align standalone RTL lines on the primary screen
+# rtl_tables = "off"       # off | align | mirror; experimental closed RTL box tables
 copy_on_select = false     # Cmd C copies; true restores automatic copy on selection
 # working_directory = "~/projects"   # default: inherited folder, or home from the Dock
 scrollback = 10000

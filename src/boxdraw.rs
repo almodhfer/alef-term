@@ -23,7 +23,7 @@ const fn a(up: u8, down: u8, left: u8, right: u8) -> Arms {
 }
 
 /// Arms for a box-drawing character, or `None` to fall back to the font.
-fn arms(c: char) -> Option<Arms> {
+pub(crate) fn arms(c: char) -> Option<Arms> {
     let x = c as u32;
     Some(match x {
         0x2500 => a(0, 0, 1, 1), // ─
@@ -98,6 +98,24 @@ pub fn is_procedural(c: char) -> bool {
 
 /// Draw `c` filling the cell rect exactly.
 pub fn draw(canvas: &mut impl Target, c: char, x: f32, y: f32, w: f32, h: f32, fg: Rgb) {
+    draw_mirrored(canvas, c, x, y, w, h, fg, false);
+}
+
+/// Draw `c` filling the cell rect, optionally mirroring horizontal arms (UAX #9 HL6).
+///
+/// Only procedural line-drawing characters (`0x2500..=0x257F`) are mirrored;
+/// block elements and shades (`0x2580..=0x259F`) are left untouched.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_mirrored(
+    canvas: &mut impl Target,
+    c: char,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    fg: Rgb,
+    mirror: bool,
+) {
     let x = x.round();
     let y = y.round();
     let cp = c as u32;
@@ -184,7 +202,10 @@ pub fn draw(canvas: &mut impl Target, c: char, x: f32, y: f32, w: f32, h: f32, f
         return;
     }
 
-    let Some(arm) = arms(c) else { return };
+    let Some(mut arm) = arms(c) else { return };
+    if mirror {
+        std::mem::swap(&mut arm.left, &mut arm.right);
+    }
 
     // Match the monospace pitch, not the enlarged Arabic line box. Deriving
     // this from height made light borders look bold and made extra leading

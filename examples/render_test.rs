@@ -43,7 +43,9 @@ fn main() -> anyhow::Result<()> {
     let mut highlights = false;
     let mut commands = false;
     let mut contrast_demo = false;
+    let mut statement_demo = false;
     let mut minimum_contrast = 4.5;
+    let mut rtl_tables = alef_term::table::RtlTables::Off;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--arabic-scale" => scale = args.next().and_then(|v| v.parse().ok()),
@@ -60,12 +62,27 @@ fn main() -> anyhow::Result<()> {
             "--highlights" => highlights = true,
             "--commands" => commands = true,
             "--contrast-demo" => contrast_demo = true,
+            "--statement-demo" => statement_demo = true,
             "--minimum-contrast" => minimum_contrast = args.next().and_then(|v| v.parse().ok()).unwrap_or(4.5),
+            "--rtl-tables" => {
+                rtl_tables = match args.next().as_deref() {
+                    Some("align") => alef_term::table::RtlTables::Align,
+                    Some("mirror") => alef_term::table::RtlTables::Mirror,
+                    Some("off") | None => alef_term::table::RtlTables::Off,
+                    Some(other) => return Err(anyhow::anyhow!("unknown --rtl-tables mode: {other}")),
+                };
+            }
             _ => {}
         }
     }
 
-    let (rows, cols) = if contrast_demo { (13usize, 72usize) } else { (24usize, 66usize) };
+    let (rows, cols) = if contrast_demo {
+        (13usize, 72usize)
+    } else if statement_demo {
+        (11usize, 72usize)
+    } else {
+        (24usize, 66usize)
+    };
     let mut fonts = Fonts::new(size * dpi, scale)?;
     let mut term = Terminal::new(rows, cols, 1000);
     term.set_palette(Palette::from_theme(theme));
@@ -85,11 +102,31 @@ fn main() -> anyhow::Result<()> {
         "\r\n",
         "\x1b[38;2;40;80;140mAlready-readable colours stay unchanged.\x1b[0m\r\n",
     );
-    vt.feed(&mut term, if contrast_demo { demo.as_bytes() } else { SCRIPT.as_bytes() });
+    let statement = concat!(
+        "\x1b[1;36mكشف الحساب البنكي\x1b[0m\r\n",
+        "\r\n",
+        "┌───────┬────────────────┬─────────┬──────────┬──────────┐\r\n",
+        "│ \x1b[1mالنوع\x1b[0m │ \x1b[1mالوصف\x1b[0m          │ \x1b[1mالتاريخ\x1b[0m │ \x1b[1mالمبلغ\x1b[0m   │ \x1b[1mالرصيد\x1b[0m   │\r\n",
+        "├───────┼────────────────┼─────────┼──────────┼──────────┤\r\n",
+        "│ إيداع │ راتب شهري      │ 2026-01 │ \x1b[32m+15000\x1b[0m   │ 42500.00 │\r\n",
+        "│ سحب   │ فاتورة كهرباء  │ 2026-01 │ \x1b[31m-450.00\x1b[0m  │ 42050.00 │\r\n",
+        "│ تحويل │ إيجار شقة      │ 2026-02 │ \x1b[31m-3500\x1b[0m    │ 38550.00 │\r\n",
+        "└───────┴────────────────┴─────────┴──────────┴──────────┘\r\n",
+        "\r\n",
+    );
+    let body = if contrast_demo {
+        demo
+    } else if statement_demo {
+        statement
+    } else {
+        SCRIPT
+    };
+    vt.feed(&mut term, body.as_bytes());
 
     let mut renderer = Renderer::new();
     renderer.minimum_contrast = minimum_contrast;
     renderer.rtl_align = rtl_align;
+    renderer.rtl_tables = rtl_tables;
     renderer.pad_x *= dpi;
     renderer.pad_y *= dpi;
     let w = (cols as f32 * fonts.cell_w).ceil() as usize + 2 * renderer.pad_x as usize;

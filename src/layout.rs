@@ -68,6 +68,8 @@ pub struct RowContext<'a> {
     /// True when the preceding row started a left-aligned prompt/input block
     /// (so an indented RTL continuation line stays left-aligned with it).
     pub prev_left_aligned: bool,
+    /// Closed RTL table descriptor when this row belongs to a detected table.
+    pub table: Option<crate::table::TableRow<'a>>,
 }
 
 /// Stands for the cursor among the characters of a row. It has no glyph, and
@@ -126,6 +128,9 @@ pub struct RowLayout {
     /// Base direction (true for RTL) of the field that runs off the end of the
     /// row, for the row it wraps into. `None` when the row ends on a barrier.
     pub continues: Option<bool>,
+    /// True when procedural box-drawing glyphs should be horizontally mirrored
+    /// at render time (UAX #9 HL6).
+    pub mirror_boxdraw: bool,
 }
 
 impl RowLayout {
@@ -702,6 +707,9 @@ impl Layouter {
         bidi_enabled: bool,
         ctx: RowContext<'_>,
     ) -> RowLayout {
+        if let Some(tbl) = ctx.table {
+            return self.layout_table_row(row, cols, fonts, mode, bidi_enabled, tbl);
+        }
         self.pre_context.clear();
         self.pre_context.push_str(ctx.pre);
         self.post_context.clear();
@@ -962,7 +970,7 @@ impl Layouter {
             let (levels, visual_runs) = info.visual_runs(0..self.text.len());
 
             for run in &visual_runs {
-                let rtl = levels.get(run.start).map_or(false, |l| l.is_rtl());
+                let rtl = levels.get(run.start).is_some_and(|l| l.is_rtl());
                 out.rtl |= rtl;
 
                 let idxs: Vec<usize> = (s..e)
@@ -1166,6 +1174,391 @@ impl Layouter {
             self.text.push(next);
         }
         base
+    }
+
+    fn layout_table_row(
+        &mut self,
+        row: &Row,
+        cols: usize,
+        fonts: &mut Fonts,
+        mode: BidiMode,
+        bidi_enabled: bool,
+        tbl: crate::table::TableRow<'_>,
+    ) -> RowLayout {
+        self.pre_context.clear();
+        self.post_context.clear();
+        self.caret = None;
+
+        let mut out = RowLayout {
+            cell_to_column: (0..row.cells.len()).collect(),
+            rtl_cells: vec![false; row.cells.len()],
+            visual_cells: (0..cols).collect(),
+            ..Default::default()
+        };
+
+        let map_cell = |out: &mut RowLayout, cell: usize, col: usize, rtl: bool| {
+            if col < cols {
+                out.visual_cells[col] = cell;
+            }
+            if cell < out.cell_to_column.len() {
+                out.cell_to_column[cell] = col;
+                out.rtl_cells[cell] = rtl;
+            }
+        };
+
+        // Reversed trailing blanks fill 0..pad; reversed leading blanks fill
+        // (cols - tbl.left)..cols, preserving right-side indentation.
+        let pad = cols.saturating_sub(tbl.right + 1);
+        for cell in (tbl.right + 1)..cols {
+            let col = cols - 1 - cell;
+            map_cell(&mut out, cell, col, false);
+        }
+        for cell in 0..tbl.left {
+            let col = cols - 1 - cell;
+            map_cell(&mut out, cell, col, false);
+        }
+
+        match tbl.mode {
+            crate::table::TableRowMode::Align => {
+                for cell in tbl.left..=tbl.right {
+                    map_cell(&mut out, cell, pad + (cell - tbl.left), false);
+                }
+                self.items.clear();
+                for cell_idx in tbl.left..=tbl.right.min(row.cells.len().saturating_sub(1)) {
+                    let cell = &row.cells[cell_idx];
+                    if cell.attrs.contains(Attrs::WIDE_SPACER) {
+                        continue;
+                    }
+                    let whole = cell_idx < tbl.right
+                        && row.cells.get(cell_idx + 1).is_some_and(|c| c.attrs.contains(Attrs::WIDE_SPACER));
+                    let columns = if cell.attrs.contains(Attrs::WIDE_LEADING) && whole { 2 } else { 1 };
+                    self.items.push(Item {
+                        ch: cell.ch,
+                        marks: cell.marks().to_vec(),
+                        cell: cell_idx,
+                        columns,
+                        bstart: 0,
+                    });
+                }
+                let n = self.items.len();
+                self.layout_item_slice(0, n, pad, row, cols, fonts, mode, bidi_enabled, true, &mut out);
+            }
+            crate::table::TableRowMode::Mirror { is_body } => {
+                out.mirror_boxdraw = true;
+                let mut column = pad;
+                for j in (0..tbl.borders.len()).rev() {
+                    let b = tbl.borders[j];
+                    map_cell(&mut out, b, column, false);
+                    column += 1;
+                    if j == 0 {
+                        continue;
+                    }
+                    let s_cell = tbl.borders[j - 1] + 1;
+                    let e_cell = b;
+                    let slice_len = e_cell.saturating_sub(s_cell);
+                    if slice_len == 0 {
+                        continue;
+                    }
+                    if !is_body {
+                        for cell in s_cell..e_cell {
+                            map_cell(&mut out, cell, column, false);
+                            column += 1;
+                        }
+                    } else {
+                        self.layout_mirrored_cell(
+                            row,
+                            cols,
+                            fonts,
+                            mode,
+                            bidi_enabled,
+                            s_cell,
+                            e_cell,
+                            column,
+                            &mut out,
+                        );
+                        column += slice_len;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layout_mirrored_cell(
+        &mut self,
+        row: &Row,
+        cols: usize,
+        fonts: &mut Fonts,
+        mode: BidiMode,
+        bidi_enabled: bool,
+        s_cell: usize,
+        e_cell: usize,
+        slice_col: usize,
+        out: &mut RowLayout,
+    ) {
+        self.items.clear();
+        let row_end = e_cell.min(row.cells.len());
+        for cell_idx in s_cell..row_end {
+            let cell = &row.cells[cell_idx];
+            if cell.attrs.contains(Attrs::WIDE_SPACER) {
+                continue;
+            }
+            let whole = cell_idx + 1 < row_end
+                && row.cells.get(cell_idx + 1).is_some_and(|c| c.attrs.contains(Attrs::WIDE_SPACER));
+            let columns = if cell.attrs.contains(Attrs::WIDE_LEADING) && whole { 2 } else { 1 };
+            self.items.push(Item {
+                ch: cell.ch,
+                marks: cell.marks().to_vec(),
+                cell: cell_idx,
+                columns,
+                bstart: 0,
+            });
+        }
+        let n = self.items.len();
+        let blank = |it: &Item| it.ch == ' ' && it.marks.is_empty();
+        let lead = self.items.iter().take_while(|it| blank(it)).count();
+        if lead == n {
+            for (k, cell) in (s_cell..e_cell).enumerate() {
+                let col = slice_col + k;
+                if col < cols {
+                    out.visual_cells[col] = cell;
+                }
+                if cell < out.cell_to_column.len() {
+                    out.cell_to_column[cell] = col;
+                    out.rtl_cells[cell] = false;
+                }
+            }
+            return;
+        }
+        let trail = self.items[lead..].iter().rev().take_while(|it| blank(it)).count();
+        let content_end = n - trail;
+
+        self.text.clear();
+        for it in &self.items[lead..content_end] {
+            self.text.push(it.ch);
+            for m in &it.marks {
+                self.text.push(*m);
+            }
+        }
+        let para_rtl = if !bidi_enabled {
+            false
+        } else {
+            let base = match mode {
+                BidiMode::Auto => auto_base(&self.text),
+                BidiMode::ForceLtr => Some(Level::ltr()),
+                BidiMode::ForceRtl => Some(Level::rtl()),
+            };
+            ParagraphBidiInfo::new(&self.text, base).paragraph_level.is_rtl()
+        };
+
+        let mut place_item = |idx: usize, col: &mut usize| {
+            let it = &self.items[idx];
+            for k in 0..it.columns {
+                if *col + k < cols {
+                    out.visual_cells[*col + k] = it.cell + k;
+                }
+                if it.cell + k < out.cell_to_column.len() {
+                    out.cell_to_column[it.cell + k] = *col + k;
+                    out.rtl_cells[it.cell + k] = false;
+                }
+            }
+            *col += it.columns;
+        };
+
+        let content_cols: usize = self.items[lead..content_end].iter().map(|it| it.columns).sum();
+        let mut col = slice_col;
+        let (content_start, right_pad_items): (usize, (usize, usize)) = if para_rtl {
+            // Keep at most 1 blank adjacent to the right border; permute
+            // excess trailing and leading blanks to the left of the cell.
+            let right_keep = lead.min(1);
+            for idx in content_end..n {
+                place_item(idx, &mut col);
+            }
+            for idx in right_keep..lead {
+                place_item(idx, &mut col);
+            }
+            (col, (0, right_keep))
+        } else {
+            for idx in 0..lead {
+                place_item(idx, &mut col);
+            }
+            (col, (content_end, n))
+        };
+        let mut rcol = content_start + content_cols;
+        for idx in right_pad_items.0..right_pad_items.1 {
+            place_item(idx, &mut rcol);
+        }
+        // Any remaining virtual cells past row.cells.len() stay mapped 1:1.
+        for cell in row_end..e_cell {
+            if rcol < cols {
+                out.visual_cells[rcol] = cell;
+            }
+            rcol += 1;
+        }
+
+        self.layout_item_slice(
+            lead,
+            content_end,
+            content_start,
+            row,
+            cols,
+            fonts,
+            mode,
+            bidi_enabled,
+            false,
+            out,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layout_item_slice(
+        &mut self,
+        start_idx: usize,
+        end_idx: usize,
+        mut column: usize,
+        row: &Row,
+        cols: usize,
+        fonts: &mut Fonts,
+        mode: BidiMode,
+        bidi_enabled: bool,
+        allow_structured: bool,
+        out: &mut RowLayout,
+    ) {
+        let mut segments: Vec<(usize, usize, SegMode)> = Vec::new();
+        let is_barrier_char = |it: &Item| crate::boxdraw::is_procedural(it.ch) || it.ch == '\t';
+        let blank = |it: &Item| it.ch == ' ' && it.marks.is_empty();
+        let mut i = start_idx;
+        while i < end_idx {
+            let it = &self.items[i];
+            let blank_run = if blank(it) {
+                let mut j = i;
+                while j < end_idx && blank(&self.items[j]) {
+                    j += 1;
+                }
+                j - i
+            } else {
+                0
+            };
+            if is_barrier_char(it) || blank_run >= 2 {
+                let end = if blank_run >= 2 { i + blank_run } else { i + 1 };
+                segments.push((i, end, SegMode::Barrier));
+                i = end;
+            } else {
+                let seg_start = i;
+                while i < end_idx {
+                    let it = &self.items[i];
+                    if is_barrier_char(it) {
+                        break;
+                    }
+                    if blank(it) {
+                        let mut j = i;
+                        while j < end_idx && blank(&self.items[j]) {
+                            j += 1;
+                        }
+                        if j - i >= 2 {
+                            break;
+                        }
+                        i = j;
+                    } else {
+                        i += 1;
+                    }
+                }
+                let (mut ts, mut te) = (seg_start, i);
+                while ts < te && blank(&self.items[ts]) {
+                    ts += 1;
+                }
+                while te > ts && blank(&self.items[te - 1]) {
+                    te -= 1;
+                }
+                if seg_start < ts {
+                    segments.push((seg_start, ts, SegMode::Barrier));
+                }
+                if ts < te {
+                    if allow_structured && bidi_enabled && mode == BidiMode::Auto {
+                        let leads = self.items[start_idx..ts].iter().rev()
+                            .find(|it| !blank(it))
+                            .is_none_or(is_barrier_char);
+                        structured_fields(&self.items, row, ts, te, leads, false, &mut segments);
+                    } else {
+                        segments.push((ts, te, SegMode::Normal));
+                    }
+                }
+                if te < i {
+                    segments.push((te, i, SegMode::Barrier));
+                }
+            }
+        }
+
+        let mut runs: Vec<(Vec<usize>, bool, usize)> = Vec::new();
+        for (s, e, seg_mode) in segments {
+            if seg_mode != SegMode::Normal || !bidi_enabled {
+                let start_col = column;
+                for it in &self.items[s..e] {
+                    for k in 0..it.columns {
+                        if column + k < cols {
+                            out.visual_cells[column + k] = it.cell + k;
+                        }
+                        if it.cell + k < out.cell_to_column.len() {
+                            out.cell_to_column[it.cell + k] = column + k;
+                        }
+                    }
+                    column += it.columns;
+                }
+                runs.push(((s..e).collect(), false, start_col));
+                continue;
+            }
+            self.text.clear();
+            for idx in s..e {
+                self.items[idx].bstart = self.text.len();
+                let it = &self.items[idx];
+                self.text.push(it.ch);
+                for m in &it.marks {
+                    self.text.push(*m);
+                }
+            }
+            let base = match mode {
+                BidiMode::Auto => auto_base(&self.text),
+                BidiMode::ForceLtr => Some(Level::ltr()),
+                BidiMode::ForceRtl => Some(Level::rtl()),
+            };
+            let info = ParagraphBidiInfo::new(&self.text, base);
+            let (levels, visual_runs) = info.visual_runs(0..self.text.len());
+            for run in &visual_runs {
+                let rtl = levels.get(run.start).is_some_and(|l| l.is_rtl());
+                out.rtl |= rtl;
+                let idxs: Vec<usize> = (s..e)
+                    .filter(|&idx| self.items[idx].bstart >= run.start && self.items[idx].bstart < run.end)
+                    .collect();
+                if idxs.is_empty() {
+                    continue;
+                }
+                let run_columns: usize = idxs.iter().map(|&idx| self.items[idx].columns).sum();
+                let mut visual = idxs.clone();
+                if rtl {
+                    visual.reverse();
+                }
+                let mut c = column;
+                for &idx in &visual {
+                    let it = &self.items[idx];
+                    for k in 0..it.columns {
+                        if c + k < cols {
+                            out.visual_cells[c + k] = it.cell + k;
+                        }
+                        if it.cell + k < out.cell_to_column.len() {
+                            out.cell_to_column[it.cell + k] = c + k;
+                            out.rtl_cells[it.cell + k] = rtl;
+                        }
+                    }
+                    c += it.columns;
+                }
+                runs.push((idxs, rtl, column));
+                column += run_columns;
+            }
+        }
+        for (idxs, rtl, start) in &runs {
+            self.shape_run(idxs, *rtl, *start, false, row, fonts, out);
+        }
     }
 
     /// Shape one run and place its glyphs, starting at column `start`.
