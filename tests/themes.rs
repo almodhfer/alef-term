@@ -59,7 +59,7 @@ fn the_original_palettes_are_unchanged() {
 #[test]
 fn the_picker_filters_and_keeps_its_place() {
     let mut p = ThemePicker::new(theme("nord"));
-    assert!(std::ptr::eq(p.current().unwrap(), theme("nord")), "opens on the theme in use");
+    assert_eq!(p.current().unwrap().name, "nord", "opens on the theme in use");
 
     p.push("gruv");
     let names: Vec<_> = p.matches().iter().map(|t| t.name).collect();
@@ -75,7 +75,7 @@ fn the_picker_filters_and_keeps_its_place() {
     assert_eq!(p.current().unwrap().name, "gruvbox-light");
     p.pop(true);
     assert_eq!(p.current().unwrap().name, "gruvbox-light");
-    assert_eq!(p.matches().len(), THEMES.len());
+    assert_eq!(p.matches().len(), THEMES.len() + usize::from(cfg!(target_os = "linux")));
 
     p.push("no such theme");
     assert!(p.current().is_none());
@@ -137,6 +137,26 @@ fn a_missing_theme_line_goes_above_the_tables() {
 }
 
 #[test]
+fn system_is_the_linux_default_and_can_be_selected_from_the_picker() {
+    let mut cfg = Config::default();
+    if cfg!(target_os = "linux") {
+        assert_eq!(cfg.theme.name, "system");
+        parse("theme = \"Tokyo Night\"").unwrap().apply(&mut cfg).unwrap();
+        assert_eq!(cfg.theme.name, "tokyo-night");
+        parse("theme = \"system\"").unwrap().apply(&mut cfg).unwrap();
+        assert_eq!(cfg.theme.name, "system");
+        assert_eq!(cfg.palette.bg, cfg.desktop_theme.bg);
+
+        let mut p = ThemePicker::with_system(&cfg.theme, Some(cfg.desktop_theme));
+        assert_eq!(p.current().unwrap().name, "system");
+        p.step(1);
+        assert_ne!(p.current().unwrap().name, "system");
+        p.push("system");
+        assert_eq!(p.current().unwrap().name, "system");
+    }
+}
+
+#[test]
 fn the_example_file_takes_a_saved_theme() {
     let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/config.example.toml")).unwrap();
     let out = set_theme_line(&text, "kanagawa");
@@ -177,7 +197,7 @@ fn the_picker_is_painted_in_each_themes_colours() {
     let h = (34.0 * fonts.cell_h) as usize + 4;
     let mut buf = vec![0u32; w * h];
     let mut canvas = Canvas { buf: &mut buf, width: w, height: h };
-    let themes: Vec<&'static Theme> = THEMES.iter().collect();
+    let themes: Vec<Theme> = THEMES.to_vec();
     let opts = DrawOpts {
         picker: Some(PickerView { query: "", themes: &themes, selected: 3 }),
         ..Default::default()

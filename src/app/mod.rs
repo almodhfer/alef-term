@@ -91,9 +91,11 @@ pub struct Config {
     /// Flash the window edge, in green, when text reaches the clipboard.
     pub copy_flash: bool,
     pub palette: crate::color::Palette,
-    /// The theme the palette comes from, and the configuration file's colours
-    /// laid over it.
-    pub theme: &'static Theme,
+    /// The selected theme (`"system"` follows the live desktop palette).
+    pub theme: Theme,
+    /// The latest system/desktop theme, kept even while a built-in is selected
+    /// so the picker can preview System and new windows start current.
+    pub desktop_theme: Theme,
     pub colors: crate::color::Overrides,
     /// The configuration file, where a theme chosen in the picker is
     /// remembered. `None` keeps the choice for this run only.
@@ -111,6 +113,12 @@ enum Output {
 
 impl Default for Config {
     fn default() -> Self {
+        let desktop_theme = crate::desktop::initial_theme();
+        let theme = if cfg!(target_os = "linux") {
+            desktop_theme
+        } else {
+            *crate::color::default_theme()
+        };
         Config {
             font: None,
             arabic_font: None,
@@ -138,8 +146,9 @@ impl Default for Config {
             cursor_blink: false,
             visual_bell: true,
             copy_flash: true,
-            palette: crate::color::Palette::dark(),
-            theme: crate::color::default_theme(),
+            palette: crate::color::Palette::from_theme(&theme),
+            theme,
+            desktop_theme,
             colors: Default::default(),
             config_path: None,
             software: std::env::var_os("ALEF_TERM_SOFTWARE").is_some(),
@@ -155,9 +164,14 @@ impl Config {
         p
     }
 
-    pub fn set_theme(&mut self, t: &'static Theme) {
-        self.theme = t;
+    pub fn set_theme(&mut self, t: &Theme) {
+        self.theme = *t;
         self.palette = self.palette_for(t);
+    }
+
+    /// Whether the selected theme follows the desktop live.
+    pub fn follows_desktop(&self) -> bool {
+        self.theme.name == crate::color::SYSTEM_NAME
     }
 }
 
@@ -265,6 +279,7 @@ pub struct App {
     cfg: Config,
     proxy: EventLoopProxy<Wake>,
     panes: Vec<Pane>,
+    desktop: Option<crate::desktop::Watcher>,
     next_group: u64,
     next_session: u64,
 }
@@ -311,7 +326,21 @@ impl App {
     pub fn new(cfg: Config, proxy: EventLoopProxy<Wake>) -> anyhow::Result<App> {
         // Fail early on what every pane needs, before the event loop starts.
         Fonts::with_families(cfg.font_size, cfg.arabic_scale, cfg.font.as_deref(), cfg.arabic_font.as_deref())?;
-        Ok(App { cfg, proxy, panes: Vec::new(), next_group: 0, next_session: 0 })
+        let wake_proxy = proxy.clone();
+        let desktop = crate::desktop::Watcher::start(move || {
+            let _ = wake_proxy.send_event(Wake);
+        });
+        Ok(App { cfg, proxy, panes: Vec::new(), desktop, next_group: 0, next_session: 0 })
+    }
+
+    fn apply_desktop_theme(&mut self, theme: Theme) {
+        self.cfg.desktop_theme = theme;
+        if self.cfg.follows_desktop() {
+            self.cfg.set_theme(&theme);
+        }
+        for pane in &mut self.panes {
+            pane.desktop_theme_changed(theme);
+        }
     }
 
     /// Panes sharing pane `i`'s window, in tab order.
@@ -464,6 +493,9 @@ impl ApplicationHandler<Wake> for App {
     fn user_event(&mut self, _el: &ActiveEventLoop, _: Wake) {
         // Output is drained once in about_to_wait, after input events have
         // been delivered. A wake must not itself start another parse/redraw.
+        if let Some(theme) = self.desktop.as_ref().and_then(|w| w.take()) {
+            self.apply_desktop_theme(theme);
+        }
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
@@ -521,11 +553,16 @@ impl ApplicationHandler<Wake> for App {
                 }
             }
             Some(Request::SetTheme(name)) => {
-                let Some(t) = find_theme(name) else { return };
+                let t = if crate::color::is_system_theme(name) {
+                    self.cfg.desktop_theme
+                } else {
+                    let Some(t) = find_theme(name) else { return };
+                    *t
+                };
                 // New windows start with it too.
-                self.cfg.set_theme(t);
+                self.cfg.set_theme(&t);
                 for pane in &mut self.panes {
-                    pane.apply_theme(t);
+                    pane.apply_theme(&t);
                 }
                 if let Some(path) = &self.cfg.config_path {
                     if let Err(e) = crate::config::save_theme(path, t.name) {

@@ -10,6 +10,7 @@ pub mod boxdraw;
 pub mod color;
 pub mod config;
 pub mod commands;
+pub mod desktop;
 pub mod cli;
 mod clipboard;
 pub mod input;

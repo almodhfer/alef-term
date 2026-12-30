@@ -13,14 +13,14 @@ impl Pane {
     pub(super) fn picker_open(&mut self) {
         self.commands = None;
         self.search = None;
-        self.picker = Some(ThemePicker::new(self.cfg.theme));
+        self.picker = Some(ThemePicker::with_system(&self.cfg.theme, Some(self.cfg.desktop_theme)));
         self.needs_redraw = true;
     }
 
     /// Show the highlighted theme in this window without committing to it.
     pub(super) fn picker_preview(&mut self) {
         let Some(t) = self.picker.as_ref().and_then(|p| p.current()) else { return };
-        self.show_palette(self.cfg.palette_for(t));
+        self.show_palette(self.cfg.palette_for(&t));
         self.needs_redraw = true;
     }
 
