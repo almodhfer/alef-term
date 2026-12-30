@@ -6,7 +6,7 @@
 //! reported rather than silently ignored.
 
 use crate::app::Config;
-use crate::color::{find_theme, Overrides, Rgb, THEMES};
+use crate::color::{find_theme, is_system_theme, Overrides, Rgb, SYSTEM_NAME, THEMES};
 use crate::term::{BidiMode, CursorShape};
 use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
@@ -297,10 +297,19 @@ impl File {
             };
         }
         if let Some(t) = &self.theme {
-            cfg.theme = find_theme(t).ok_or_else(|| {
-                let names: Vec<&str> = THEMES.iter().map(|t| t.name).collect();
-                anyhow!("theme: no theme called {t:?}; the built-in ones are {}", names.join(", "))
-            })?;
+            if is_system_theme(t) {
+                let system = cfg.desktop_theme;
+                cfg.set_theme(&system);
+            } else {
+                let found = find_theme(t).ok_or_else(|| {
+                    let mut names: Vec<&str> = THEMES.iter().map(|t| t.name).collect();
+                    if cfg!(target_os = "linux") {
+                        names.insert(0, SYSTEM_NAME);
+                    }
+                    anyhow!("theme: no theme called {t:?}; the themes are {}", names.join(", "))
+                })?;
+                cfg.set_theme(found);
+            }
         }
         let c = &self.colors;
         if c.ansi.len() > 16 {
@@ -321,7 +330,8 @@ impl File {
             selection_fg: color("selection_foreground", &c.selection_foreground)?.or(old.selection_fg),
             ansi: if ansi.is_empty() { old.ansi.clone() } else { ansi },
         };
-        cfg.set_theme(cfg.theme);
+        let selected = cfg.theme;
+        cfg.set_theme(&selected);
         Ok(())
     }
 }
@@ -331,6 +341,13 @@ impl File {
 pub fn reload(current: &Config) -> Result<Config> {
     let path = current.config_path.as_deref().ok_or_else(|| anyhow!("no configuration path is available"))?;
     let mut next = Config::default();
+    // Keep the live desktop palette rather than the startup snapshot when the
+    // config still follows System.
+    let desktop = current.desktop_theme;
+    next.desktop_theme = desktop;
+    if next.follows_desktop() {
+        next.set_theme(&desktop);
+    }
     load(path)?.apply(&mut next)?;
     current.cli_overrides.apply(&mut next)?;
     next.config_path = current.config_path.clone();

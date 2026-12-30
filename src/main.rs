@@ -24,8 +24,8 @@ Options:
   --scroll-lines <n>           lines per wheel notch (default 3)
   --touch-scroll <f>           trackpad scroll speed (default 3)
   --no-alternate-scroll        disable wheel-to-arrow conversion in full-screen programs
-  --theme <name>               colour theme (default dark)
-  --list-themes                print the built-in themes
+  --theme <name>               colour theme (default system on Linux, dark on macOS)
+  --list-themes                print the themes (including System on Linux)
   --renderer <gpu|software>    drawing backend (default gpu)
   --config <path>              settings file (default ~/.config/alef-term/config.toml)
   --check-config               validate settings without opening a window
@@ -54,6 +54,9 @@ Keys:
             return Ok(());
         }
         alef_term::cli::Command::ListThemes => {
+            if cfg!(target_os = "linux") {
+                println!("{:<18} {}", alef_term::color::SYSTEM_NAME, "System");
+            }
             for t in THEMES { println!("{:<18} {}", t.name, t.title); }
             return Ok(());
         }

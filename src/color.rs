@@ -75,7 +75,7 @@ impl Default for Color {
 }
 
 /// A named colour scheme: the 16 ANSI colours and the terminal's own colours.
-#[derive(Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Theme {
     /// What the configuration file calls it.
     pub name: &'static str,
@@ -132,6 +132,53 @@ const fn theme(
         search_bg: mix(bg, rgb[3], 72),
         search_current_bg: mix(bg, rgb[3], 128),
     }
+}
+
+/// The name of the live desktop/shell theme entry.
+pub const SYSTEM_NAME: &str = "system";
+
+/// Build the live desktop theme from an exact terminal palette.
+pub fn system_theme(ansi: [Rgb; 16], fg: Rgb, bg: Rgb, cursor: Rgb, selection_bg: Rgb) -> Theme {
+    let mut t = Theme {
+        name: SYSTEM_NAME,
+        title: "System",
+        ansi,
+        fg,
+        bg,
+        cursor,
+        selection_bg,
+        search_bg: bg,
+        search_current_bg: bg,
+    };
+    refresh_search(&mut t);
+    t
+}
+
+/// Recompute the search highlights from the background and yellow slot.
+pub fn refresh_search(t: &mut Theme) {
+    t.search_bg = mix(t.bg, t.ansi[3], 72);
+    t.search_current_bg = mix(t.bg, t.ansi[3], 128);
+}
+
+/// Apply a desktop accent to cursor, selection, search and the blue slots.
+pub fn with_accent(mut t: Theme, accent: Rgb) -> Theme {
+    t.cursor = accent;
+    t.ansi[4] = accent;
+    let dark = {
+        let Rgb(r, g, b) = t.bg;
+        0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32 <= 128.0
+    };
+    t.ansi[12] = if dark {
+        mix(accent, Rgb(255, 255, 255), 64)
+    } else {
+        mix(accent, Rgb(0, 0, 0), 48)
+    };
+    t.selection_bg = mix(t.bg, accent, 96);
+    if t.selection_bg == t.bg {
+        t.selection_bg = mix(accent, t.fg, 64);
+    }
+    refresh_search(&mut t);
+    t
 }
 
 /// Every built-in theme, in the order the picker lists them.
@@ -255,6 +302,11 @@ pub fn find_theme(name: &str) -> Option<&'static Theme> {
 /// The theme used when nothing says otherwise.
 pub fn default_theme() -> &'static Theme {
     &THEMES[0]
+}
+
+/// Whether `name` selects the live desktop theme.
+pub fn is_system_theme(name: &str) -> bool {
+    name.trim().eq_ignore_ascii_case(SYSTEM_NAME)
 }
 
 /// Colours the configuration file sets on top of whichever theme is in use.

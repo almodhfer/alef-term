@@ -28,7 +28,7 @@ visual_bell = true
 copy_flash = true          # green edge flash when text is copied
 
 minimum_contrast = 4.5      # 1..21; 1 preserves exact application ink colours
-theme = "dark"              # see `alef-term --list-themes`, or press Cmd Shift T
+theme = "system"            # follows the desktop on Linux; see `--list-themes` (Cmd Shift T)
 renderer = "gpu"            # gpu | software (the fallback when there is no GPU)
 
 [colors]

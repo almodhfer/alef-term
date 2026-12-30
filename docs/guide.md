@@ -120,12 +120,34 @@ left out of the palette.
 
 <img src="images/themes.png" alt="Nine of the eighteen built-in themes, each showing the same Arabic and English text" width="100%">
 
-Eighteen themes are built in: the default `dark` and `light`, Dracula, Nord,
-Gruvbox (dark and light), Solarized (dark and light), Tokyo Night, Catppuccin
-(Mocha and Latte), One Dark, Monokai, GitHub (dark and light), Rosé Pine,
-Kanagawa and Everforest. `alef-term --list-themes` prints their names.
+Eighteen themes are built in: `dark` and `light` (the macOS default is
+`dark`), Dracula, Nord, Gruvbox (dark and light), Solarized (dark and light),
+Tokyo Night, Catppuccin (Mocha and Latte), One Dark, Monokai, GitHub (dark and
+light), Rosé Pine, Kanagawa and Everforest. On Linux there is also `system`,
+the default when no theme is selected. `alef-term --list-themes` prints the
+names.
 
-Press `Cmd Shift T` to pick one from inside the terminal. The list is filtered
+On Linux, `system` follows the desktop and shell live, without a restart. It
+reads full terminal palettes from DMS/Dux (`~/.cache/dms/dms-colors.json`),
+Caelestia (`~/.local/state/caelestia/scheme.json`), Quickshell/end-4
+(`~/.local/state/quickshell/user/generated/colors.json`), Noctalia custom
+palettes, and pywal (`~/.cache/wal/colors.json`). Otherwise it reads the
+freedesktop portal's light/dark preference and accent, with GNOME `gsettings`,
+KDE `kdeglobals`, XFCE and GTK settings as fallbacks. When only an accent is
+known, it goes on the cursor, selection, search highlight and ANSI blue slots;
+light/dark comes from the desktop or the shell's palette. With no signal it
+falls back to `dark`.
+
+Any palette tool (matugen, Noctalia, Caelestia, Quickshell templates) can also
+write a flat `~/.config/alef-term/theme.json`; a matugen template is shipped in
+`docs/matugen/alef-term.json`. It accepts `background`/`bg`, `foreground`/`fg`/
+`text`, `cursor`, `selection_bg`, `accent`/`primary`, `mode` (`dark` or
+`light`), and an optional 16-entry `ansi` array. A full palette keeps its exact
+ANSI colours; without one, Alef's dark/light base gets the accent applied.
+
+Press `Cmd Shift T` to pick a theme from inside the terminal. On Linux `System`
+is the first entry and selecting it follows the desktop again; picking a
+built-in theme wins completely over the desktop accent. The list is filtered
 as you type, the window previews the theme under the highlight, `Enter` keeps
 it and `Esc` goes back. The choice applies to every open window and is saved as
 the `theme` line of the configuration file; nothing else in the file is

@@ -489,9 +489,29 @@ impl Pane {
 
     /// Switch to `t` for good: this window's colours, and what it restores
     /// when a program resets them.
-    pub(super) fn apply_theme(&mut self, t: &'static Theme) {
+    pub(super) fn apply_theme(&mut self, t: &Theme) {
         self.cfg.set_theme(t);
         self.show_palette(self.cfg.palette.clone());
+    }
+
+    /// A new desktop palette arrived. Built-in selections keep their colours;
+    /// System updates in place with no restart.
+    pub(super) fn desktop_theme_changed(&mut self, t: Theme) {
+        self.cfg.desktop_theme = t;
+        if let Some(picker) = &mut self.picker {
+            picker.update_system(t);
+        }
+        if self.cfg.follows_desktop() {
+            self.cfg.set_theme(&t);
+            self.show_palette(self.cfg.palette.clone());
+        } else if self
+            .picker
+            .as_ref()
+            .and_then(|p| p.current())
+            .is_some_and(|current| current.name == crate::color::SYSTEM_NAME)
+        {
+            self.show_palette(self.cfg.palette_for(&t));
+        }
     }
 
     pub(super) fn apply_config(&mut self, cfg: &Config, fonts: Option<Fonts>) {

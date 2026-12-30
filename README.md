@@ -162,7 +162,12 @@ the ones you like. macOS has Geeza Pro as well.
 
 ![A line of poetry in Noto Naskh Arabic, Amiri and Scheherazade New](docs/images/arabic-fonts.png)
 
-### Eighteen themes
+### Eighteen themes, and your desktop's
+
+On Linux, Alef starts on **System**: it follows your desktop's light/dark mode,
+accent and shell palette (DMS/Dux, Caelestia, Quickshell, Noctalia, pywal, KDE,
+GNOME, GTK and the freedesktop portal), updating live. Pick a built-in theme
+and it stays put instead. See [Using Alef](docs/guide.md#themes).
 
 ![Nine of the built-in themes, each showing the same Arabic and English text](docs/images/themes.png)
 

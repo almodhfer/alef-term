@@ -22,7 +22,7 @@ pub struct SearchBar<'a> {
 pub struct PickerView<'a> {
     pub query: &'a str,
     /// The themes that match the query, and which of them is highlighted.
-    pub themes: &'a [&'static Theme],
+    pub themes: &'a [Theme],
     pub selected: usize,
 }
 
